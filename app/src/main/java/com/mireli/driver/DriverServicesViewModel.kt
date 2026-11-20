@@ -204,12 +204,6 @@ class DriverServicesViewModel(application:Application):AndroidViewModel(applicat
         if (session === active) mutable.value = mutable.value.copy(airportTransfers = data)
     }
 
-    fun quoteAirportTransfer(id: String, amount: Int) = work {
-        val active = session ?: return@work
-        val data = api.request("/airport-transfers/$id/quote", "POST", active.token, json = JSONObject().put("quoteKes", amount))
-        if (session === active) mutable.value = mutable.value.copy(airportTransfers = data)
-    }
-
     fun airportTransferCommand(id: String, action: String) = work {
         val active = session ?: return@work
         val data = api.request("/airport-transfers/$id/commands", "POST", active.token, json = JSONObject().put("action", action))

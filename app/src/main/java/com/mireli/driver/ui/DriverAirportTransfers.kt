@@ -5,21 +5,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import org.json.JSONArray
 import org.json.JSONObject
@@ -35,7 +28,6 @@ internal fun DriverAirportTransfersCard(
     loading: Boolean,
     onRefresh: () -> Unit,
     onService: (String) -> Unit,
-    onQuote: (String, Int) -> Unit,
     onCommand: (String, String) -> Unit,
 ) {
     Card(Modifier.fillMaxWidth()) {
@@ -55,8 +47,8 @@ internal fun DriverAirportTransfersCard(
                         )
                     }
                 }
-                AirportTransferRows(data.optJSONArray("assigned"), loading, onQuote, onCommand)
-                AirportTransferRows(data.optJSONArray("requests"), loading, onQuote, onCommand)
+                AirportTransferRows(data.optJSONArray("assigned"), loading, onCommand)
+                AirportTransferRows(data.optJSONArray("requests"), loading, onCommand)
                 if (data.optString("rideService") != "sgr" &&
                     data.optJSONArray("assigned")?.length() == 0 && data.optJSONArray("requests")?.length() == 0) {
                     Text("No airport requests right now.")
@@ -70,7 +62,6 @@ internal fun DriverAirportTransfersCard(
 private fun AirportTransferRows(
     rows: JSONArray?,
     loading: Boolean,
-    onQuote: (String, Int) -> Unit,
     onCommand: (String, String) -> Unit,
 ) {
     for (index in 0 until (rows?.length() ?: 0)) {
@@ -81,8 +72,6 @@ private fun AirportTransferRows(
         val address = ride.optString("address")
         val pickup = runCatching { Instant.parse(ride.getString("pickupAt")) }.getOrNull()
         val status = ride.optString("status")
-        var fare by rememberSaveable(id) { mutableStateOf("") }
-        val amount = fare.toIntOrNull()
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(if (from) "$airport to $address" else "$address to $airport", style = MaterialTheme.typography.titleSmall)
@@ -91,23 +80,11 @@ private fun AirportTransferRows(
                 (ride.opt("luggage") as? String)?.let { Text("Luggage: $it") }
                 (ride.opt("contactPhone") as? String)?.let { Text("Passenger: $it") }
                 if (status == "requested") {
-                    OutlinedTextField(
-                        value = fare,
-                        onValueChange = { fare = it.filter(Char::isDigit).take(7) },
-                        label = { Text("Total fare (KSh)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
-                        enabled = !loading,
-                    )
-                    Button(enabled = !loading && amount != null && amount in 1..1_000_000, onClick = { amount?.let { onQuote(id, it) } }) {
-                        Text("Send fare quote")
+                    Button(enabled = !loading, onClick = { onCommand(id, "accept") }) {
+                        Text("Accept transfer")
                     }
                 } else {
-                    Text("KSh ${ride.optInt("quoteKes")} · " + when (status) {
-                        "quoted" -> "Awaiting passenger confirmation"
-                        "confirmed" -> "Confirmed"
-                        else -> "On the road"
-                    })
+                    Text(if (status == "confirmed") "Confirmed" else "On the road")
                     if (status == "confirmed") {
                         Button(
                             onClick = { onCommand(id, "start") },
@@ -118,7 +95,7 @@ private fun AirportTransferRows(
                         Button(onClick = { onCommand(id, "complete") }, enabled = !loading) { Text("Complete transfer") }
                     } else {
                         TextButton(onClick = { onCommand(id, "cancel") }, enabled = !loading) {
-                            Text(if (status == "quoted") "Withdraw quote" else "Cancel transfer")
+                            Text("Cancel transfer")
                         }
                     }
                 }

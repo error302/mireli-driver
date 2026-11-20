@@ -468,7 +468,6 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
                             loading = state.loading,
                             onRefresh = vm::refreshAirportTransfers,
                             onService = vm::setRideService,
-                            onQuote = vm::quoteAirportTransfer,
                             onCommand = vm::airportTransferCommand,
                         )
                     }
