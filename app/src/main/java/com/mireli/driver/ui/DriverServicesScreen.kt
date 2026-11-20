@@ -462,6 +462,16 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
                             enabled = !state.loading,
                         ) { Text("Resume guided application", color = MaterialTheme.colorScheme.secondary) }
                     }
+                    if (!guidedApplication && state.eligibility?.optBoolean("eligible") == true) item {
+                        DriverAirportTransfersCard(
+                            data = state.airportTransfers,
+                            loading = state.loading,
+                            onRefresh = vm::refreshAirportTransfers,
+                            onService = vm::setRideService,
+                            onQuote = vm::quoteAirportTransfer,
+                            onCommand = vm::airportTransferCommand,
+                        )
+                    }
                     val profileReady = profile.optString("fullName").let { it != "New applicant" && it.trim().length >= 3 } &&
                         profile.optString("plate").isNotBlank() && (profile.opt("phone") as? String).orEmpty().isNotBlank() &&
                         app.optString("licenceClass").isNotBlank() && profile.optString("cabType").isNotBlank()

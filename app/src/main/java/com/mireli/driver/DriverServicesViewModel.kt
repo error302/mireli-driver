@@ -24,6 +24,7 @@ data class DocumentUpload(val type: String, val uploading: Boolean = false, val 
 
 data class DriverServiceState(val loading:Boolean=true,val signedIn:Boolean=false,val challengeId:String?=null,
     val demoCode:String?=null,val challengeEmail:String?=null,val onboarding:JSONObject?=null,val earnings:JSONObject?=null,val support:JSONObject?=null,val supportSent:Int=0,val eligibility:JSONObject?=null,val trips:JSONObject?=null,val tripDataCurrent:Boolean=false,val pendingTripAction:Boolean=false,val emailSignInOpen:Boolean?=null,val registrationOpen:Boolean?=null,val navigationOpen:Boolean=false,val serviceMessage:String?=null,val supportEmail:String=DEFAULT_SUPPORT_EMAIL,val resendAt:Long=0,val error:String?=null,
+    val airportTransfers: JSONObject? = null,
     val documentUpload: DocumentUpload? = null, val destinationSearchOpen: Boolean = false, val satelliteOpen: Boolean = false,
     val trackingOpen: Boolean = false, val supportPhone: String? = null, val supportDraft: SupportDraft = SupportDraft(),
     val supportError: String? = null)
@@ -189,6 +190,30 @@ class DriverServicesViewModel(application:Application):AndroidViewModel(applicat
             supportPhone = status.optString("supportPhone").takeIf { it.matches(Regex("^\\+?[0-9]{7,15}$")) },
             trackingOpen = com.mireli.driver.service.TripBroadcastService.supported(status)
         )
+    }
+
+    fun refreshAirportTransfers() = work {
+        val active = session ?: return@work
+        val data = api.request("/airport-transfers", token = active.token)
+        if (session === active) mutable.value = mutable.value.copy(airportTransfers = data)
+    }
+
+    fun setRideService(service: String) = work {
+        val active = session ?: return@work
+        val data = api.request("/ride-service", "PUT", active.token, json = JSONObject().put("rideService", service))
+        if (session === active) mutable.value = mutable.value.copy(airportTransfers = data)
+    }
+
+    fun quoteAirportTransfer(id: String, amount: Int) = work {
+        val active = session ?: return@work
+        val data = api.request("/airport-transfers/$id/quote", "POST", active.token, json = JSONObject().put("quoteKes", amount))
+        if (session === active) mutable.value = mutable.value.copy(airportTransfers = data)
+    }
+
+    fun airportTransferCommand(id: String, action: String) = work {
+        val active = session ?: return@work
+        val data = api.request("/airport-transfers/$id/commands", "POST", active.token, json = JSONObject().put("action", action))
+        if (session === active) mutable.value = mutable.value.copy(airportTransfers = data)
     }
     fun refreshServiceStatus()=work {serviceStatus()}
     fun requestCode(email:String, registering:Boolean=false)=work {
