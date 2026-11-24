@@ -48,7 +48,9 @@ import com.mireli.driver.domain.estimatedRemainingSeconds
 import com.mireli.driver.domain.nearestRoutePointIndex
 import com.mireli.driver.domain.remainingDistanceMeters
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.maplibre.android.MapLibre
 import org.maplibre.android.annotations.IconFactory
@@ -126,9 +128,14 @@ internal fun openMaps(context:Context,url:String):Boolean {
     onStartNavigation: ((NavigationStop) -> Unit)? = null,
     onPickupSearch: (suspend (String, GeoPoint?) -> List<DriverDestination>)? = null,
     onPickupRoute: (suspend (GeoPoint, GeoPoint, Boolean) -> DriverRoute)? = null,
-    compact: Boolean = false, seatsWaiting: Int? = null, enabled: Boolean = true) {
+    compact: Boolean = false, seatsWaiting: Int? = null, enabled: Boolean = true,
+    directStop: NavigationStop? = null,
+    onShareProgress: (suspend (Location, Int?) -> Unit)? = null,
+) {
     val context=LocalContext.current
     val lifecycleOwner=LocalLifecycleOwner.current
+    val routeScope = rememberCoroutineScope()
+    var pointRouteJob by remember { mutableStateOf<Job?>(null) }
     val tripId=trip.getString("id")
     var failed by remember {mutableStateOf(false)}
     var disclosure by rememberSaveable(tripId){mutableStateOf(false)}
@@ -149,7 +156,7 @@ internal fun openMaps(context:Context,url:String):Boolean {
         locationFix = null
         locationError = "Waiting for a fresh location fix…"
     }
-    val routingAvailable by rememberUpdatedState(onRequestRoute != null)
+    val routingAvailable by rememberUpdatedState(onRequestRoute != null || (directStop != null && onPickupRoute != null))
     LaunchedEffect(routingAvailable) {
         if (!routingAvailable) {
             disclosure = false
@@ -161,7 +168,7 @@ internal fun openMaps(context:Context,url:String):Boolean {
         }
     }
     val navigate=onNavigate?:{url:String->openMaps(context,url)}
-    val stops = trip.navigationStops()
+    val stops = directStop?.let { listOf(it) } ?: trip.navigationStops()
     val phase = trip.optString("phase")
     val direction = trip.optString("direction")
     // Home (door) pickups and drop-offs: passengers waiting at an address along the way,
@@ -207,9 +214,12 @@ internal fun openMaps(context:Context,url:String):Boolean {
             NavigationStop("pickup-${pickup.bookingId}", "${pickup.name} · $pickupLabel", point.latitude, point.longitude)
         }
     }
-    val defaultTarget = trip.primaryNavigationStop(stops) ?: if (compact && phase == "assigned")
+    val defaultTarget = directStop ?: trip.primaryNavigationStop(stops) ?: if (compact && phase == "assigned")
         DriverNavigation.primaryStop(stops, direction, "accepted", trip.bookedStageIds(), trip.hasDoorAddress()) else null
     var selectedStopId by rememberSaveable(tripId, phase, defaultTarget?.id){mutableStateOf(defaultTarget?.id)}
+    DisposableEffect(tripId, selectedStopId, navigating, enabled, routingAvailable) {
+        onDispose { pointRouteJob?.cancel() }
+    }
     LaunchedEffect(tripId,selectedStopId) {
         route = null; routeError = null; offRouteSamples = 0; lastRouteRequest = 0L
         routeLoading = false; routeRequestRevision++
@@ -285,27 +295,31 @@ internal fun openMaps(context:Context,url:String):Boolean {
         val shouldRequest=currentRoute==null||offRouteSamples>=3
         val now=SystemClock.elapsedRealtime()
         if(shouldRequest&&(lastRouteRequest==0L||now-lastRouteRequest>=30000L)) {
-            if (stop.id.startsWith("pickup-")) {
+            if (directStop != null || stop.id.startsWith("pickup-")) {
                 // Pickups have no stage id for the trip routing service, so route point to
                 // point. Ferry policy matches the full-screen navigator: ask ferry-free
                 // first; a ferry is used only after the driver's explicit tap.
                 val destinationRoute = onPickupRoute
                 if (destinationRoute == null) { routeLoading = false; return@LaunchedEffect }
                 routeLoading = true; routeError = null; lastRouteRequest = now
-                try {
-                    val fresh = destinationRoute(point, GeoPoint(stop.latitude, stop.longitude), !pickupFerryAllowed)
-                    route = fresh; routeError = null; offRouteSamples = 0
-                    pickupUsedFerry = pickupFerryAllowed && fresh.includesFerry == true
-                    pickupFerryFailed = false
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    val noFerryFree = (error as? DriverServiceException)?.code == "NO_FERRY_FREE_ROUTE"
-                    pickupFerryFailed = noFerryFree
-                    routeError = if (noFerryFree) "No ferry-free route to this ${pickupLabel.lowercase()}."
-                        else error.message?.take(220) ?: "Route guidance is unavailable. Use your map app or contact dispatch."
-                } finally {
-                    routeLoading = false
+                val revision = routeRequestRevision
+                pointRouteJob = routeScope.launch {
+                    try {
+                        val fresh = destinationRoute(point, GeoPoint(stop.latitude, stop.longitude), !pickupFerryAllowed)
+                        if (revision != routeRequestRevision) return@launch
+                        route = fresh; routeError = null; offRouteSamples = 0
+                        pickupUsedFerry = pickupFerryAllowed && fresh.includesFerry == true
+                        pickupFerryFailed = false
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        val noFerryFree = (error as? DriverServiceException)?.code == "NO_FERRY_FREE_ROUTE"
+                        pickupFerryFailed = noFerryFree
+                        routeError = if (noFerryFree) "No ferry-free route to this ${pickupLabel.lowercase()}."
+                            else error.message?.take(220) ?: "Route guidance is unavailable. Use your map app or contact dispatch."
+                    } finally {
+                        if (revision == routeRequestRevision) routeLoading = false
+                    }
                 }
                 return@LaunchedEffect
             }
@@ -338,6 +352,22 @@ internal fun openMaps(context:Context,url:String):Boolean {
         nextManeuver?.let{step->activeRoute.geometry.getOrNull(step.endShapeIndex)?.let{distanceMeters(point,it).toInt()}}
     }}
     val remaining = route?.let { activeRoute -> nearest?.let { estimatedRemainingSeconds(activeRoute, it) } }
+    val shareProgress by rememberUpdatedState(onShareProgress)
+    var lastSharedFix by remember(tripId, phase) { mutableLongStateOf(0L) }
+    LaunchedEffect(locationFix, phase, navigating, enabled) {
+        val fix = locationFix ?: return@LaunchedEffect
+        val share = shareProgress ?: return@LaunchedEffect
+        if (enabled && navigating && usableGuidanceFix && fix.elapsedRealtimeNanos - lastSharedFix >= 5_000_000_000L) {
+            lastSharedFix = fix.elapsedRealtimeNanos
+            try {
+                share(fix, remaining?.toInt())
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // A slow or unavailable tracking connection must not interrupt guidance.
+            }
+        }
+    }
     val eta=remaining?.let{seconds->DateTimeFormatter.ofPattern("HH:mm").withZone(ZoneId.of("Africa/Nairobi")).format(Instant.now().plusSeconds(seconds.toLong()))}
     val distanceLeft=route?.let{activeRoute->nearest?.let{remainingDistanceMeters(activeRoute,it)}}
     val atStop = accuracy != null && currentLocation != null && target != null &&
@@ -435,8 +465,8 @@ internal fun openMaps(context:Context,url:String):Boolean {
         }
     }
 
-    if (enabled && pickups.isNotEmpty()) {
-        Text("Passenger ${pickupLabel.lowercase()}s", style = MaterialTheme.typography.labelLarge)
+    if (enabled && (pickups.isNotEmpty() || directStop != null)) {
+        if (pickups.isNotEmpty()) Text("Passenger ${pickupLabel.lowercase()}s", style = MaterialTheme.typography.labelLarge)
         if (pickupStops.isNotEmpty()) LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(pickupStops, key = { it.id }) { stop ->
                 FilterChip(selected = stop.id == target?.id, onClick = { selectedStopId = stop.id }, label = { Text(stop.name) })
@@ -446,7 +476,7 @@ internal fun openMaps(context:Context,url:String):Boolean {
             DepartureNote("Couldn't pin ${pickup.name}'s address (${pickup.address}). See the manifest to call them or open the address in a maps app.")
         }
         if (pickupUsedFerry) DepartureNote("This route uses the ferry — no ferry-free route was found.")
-        if (pickupFerryFailed && target?.id?.startsWith("pickup-") == true) TextButton(onClick = {
+        if (pickupFerryFailed && (directStop != null || target?.id?.startsWith("pickup-") == true)) TextButton(onClick = {
             pickupFerryAllowed = true; pickupFerryFailed = false; routeError = null
             lastRouteRequest = 0L; routeRequestRevision++
         }, modifier = Modifier.heightIn(min = MireliDesign.TouchTarget)) {
@@ -455,7 +485,9 @@ internal fun openMaps(context:Context,url:String):Boolean {
     }
 
     if(enabled&&disclosure&&routingAvailable)AlertDialog(onDismissRequest={disclosure=false},title={Text("Allow location for navigation")},
-        text={Text("Mireli uses your device location to show your position on the map and calculate directions to the selected trip stop. Your location is sent to Mireli’s routing service only when requesting or recalculating a route. The app does not request background location permission." )},
+        text={Text(if (onShareProgress != null)
+            "During the pickup window, Mireli shares your location and estimated arrival with the passenger while airport navigation is active on this screen."
+        else "Mireli uses your device location to show your position on the map and send a route request when directions are needed.")},
         confirmButton={TextButton(onClick={
             disclosure=false
             if(hasLocationPermission)navigating=true else permissions.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION,Manifest.permission.ACCESS_COARSE_LOCATION))

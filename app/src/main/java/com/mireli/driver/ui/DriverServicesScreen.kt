@@ -469,6 +469,8 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
                             onRefresh = vm::refreshAirportTransfers,
                             onService = vm::setRideService,
                             onCommand = vm::airportTransferCommand,
+                            onRoute = vm::destinationRoute,
+                            onSharePosition = vm::shareAirportPosition,
                         )
                     }
                     val profileReady = profile.optString("fullName").let { it != "New applicant" && it.trim().length >= 3 } &&

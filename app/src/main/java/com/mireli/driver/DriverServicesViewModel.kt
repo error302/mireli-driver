@@ -209,6 +209,17 @@ class DriverServicesViewModel(application:Application):AndroidViewModel(applicat
         val data = api.request("/airport-transfers/$id/commands", "POST", active.token, json = JSONObject().put("action", action))
         if (session === active) mutable.value = mutable.value.copy(airportTransfers = data)
     }
+    suspend fun shareAirportPosition(id: String, leg: String, location: android.location.Location, etaSeconds: Int?) {
+        val active = session ?: return
+        val payload = JSONObject()
+            .put("leg", leg)
+            .put("lat", location.latitude)
+            .put("lng", location.longitude)
+            .put("recordedAt", java.time.Instant.ofEpochMilli(location.time).toString())
+            .put("etaSeconds", etaSeconds ?: JSONObject.NULL)
+        api.request("/airport-transfers/$id/position", "POST", active.token, json = payload)
+    }
+
     fun refreshServiceStatus()=work {serviceStatus()}
     fun requestCode(email:String, registering:Boolean=false)=work {
         if(mutable.value.resendAt>System.currentTimeMillis())throw DriverServiceException(429,"Please wait before requesting another code.")
