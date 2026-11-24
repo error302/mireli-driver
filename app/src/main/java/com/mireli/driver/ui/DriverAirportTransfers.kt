@@ -1,5 +1,7 @@
 package com.mireli.driver.ui
 
+import android.net.Uri
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -12,6 +14,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import org.json.JSONArray
@@ -64,14 +71,16 @@ private fun AirportTransferRows(
     loading: Boolean,
     onCommand: (String, String) -> Unit,
 ) {
+    val links = LocalUriHandler.current
     for (index in 0 until (rows?.length() ?: 0)) {
         val ride = rows?.optJSONObject(index) ?: continue
         val id = ride.getString("id")
-        val airport = if (ride.optString("airport") == "mba") "Moi Airport" else "Ukunda Airstrip"
+        val airport = if (ride.optString("airport") == "mba") "Moi International Airport, Mombasa" else "Ukunda Airstrip, Diani"
         val from = ride.optString("direction") == "from"
         val address = ride.optString("address")
         val pickup = runCatching { Instant.parse(ride.getString("pickupAt")) }.getOrNull()
         val status = ride.optString("status")
+        var directionsError by remember(id) { mutableStateOf(false) }
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(if (from) "$airport to $address" else "$address to $airport", style = MaterialTheme.typography.titleSmall)
@@ -85,6 +94,20 @@ private fun AirportTransferRows(
                     }
                 } else {
                     Text(if (status == "confirmed") "Confirmed" else "On the road")
+                    TextButton(onClick = {
+                        val destination = if (status == "confirmed") {
+                            if (from) airport else address
+                        } else {
+                            if (from) address else airport
+                        }
+                        val directions = Uri.parse("https://www.google.com/maps/dir/").buildUpon()
+                            .appendQueryParameter("api", "1")
+                            .appendQueryParameter("destination", destination)
+                            .appendQueryParameter("travelmode", "driving")
+                            .build()
+                        directionsError = runCatching { links.openUri(directions.toString()) }.isFailure
+                    }) { Text(if (status == "confirmed") "Directions to pickup" else "Directions to drop-off") }
+                    if (directionsError) Text("Could not open directions.", color = MaterialTheme.colorScheme.error)
                     if (status == "confirmed") {
                         Button(
                             onClick = { onCommand(id, "start") },

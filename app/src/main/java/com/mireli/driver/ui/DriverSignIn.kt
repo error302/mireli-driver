@@ -1,5 +1,7 @@
 package com.mireli.driver.ui
 
+import android.content.ClipboardManager
+
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -12,6 +14,7 @@ import androidx.compose.material3.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
@@ -25,6 +28,7 @@ import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
@@ -62,6 +66,7 @@ fun DriverSignInScreen(
     val canEnterEmail = signInOpen && (!registering || state.registrationOpen == true)
     val canRequest = canEnterEmail && !state.loading && email.isNotBlank()
     val canVerify = !state.loading && code.length == 6
+    val context = LocalContext.current
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val list = rememberLazyListState()
@@ -165,18 +170,38 @@ fun DriverSignInScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         Spacer(Modifier.height(6.dp))
+                        val codeFocus = remember { FocusRequester() }
+                        var clipboardHint by remember(state.challengeId) { mutableStateOf(false) }
+                        LaunchedEffect(codeFocus) { codeFocus.requestFocus() }
                         TextField(
                             code,
                             { onCodeChange(it.filter(Char::isDigit).take(6)) },
                             textStyle = MaterialTheme.typography.headlineMedium.copy(letterSpacing = 8.sp),
                             label = { Text("6-digit verification code") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Done),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
                             keyboardActions = KeyboardActions(onDone = { if (canVerify) { focus.clearFocus(); keyboard?.hide(); onVerifyCode() } }),
                             singleLine = true,
                             enabled = !state.loading,
                             colors = departureFieldColors(),
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp)
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp).focusRequester(codeFocus)
                         )
+                        TextButton(
+                            onClick = {
+                                val clipboard = context.getSystemService(ClipboardManager::class.java)
+                                val copied = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
+                                    ?.getItemAt(0)?.text?.toString().orEmpty()
+                                val compact = copied.trim().replace(Regex("[\\s-]"), "")
+                                val candidate = if (compact.matches(Regex("[0-9]{6}"))) compact
+                                    else Regex("\\b[0-9]{6}\\b").findAll(copied).take(2).singleOrNull()?.value
+                                clipboardHint = candidate == null
+                                if (candidate != null) onCodeChange(candidate)
+                                codeFocus.requestFocus()
+                            },
+                            enabled = !state.loading,
+                            modifier = Modifier.align(Alignment.End)
+                        ) { Text("Paste code") }
+                        if (clipboardHint) Text("Copy the six-digit code from your email, then paste it here.",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     DepartureButton(onClick = { focus.clearFocus(); keyboard?.hide(); onVerifyCode() },
                         enabled = canVerify, modifier = Modifier.fillMaxWidth()) {
