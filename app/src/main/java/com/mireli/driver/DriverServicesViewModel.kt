@@ -398,6 +398,18 @@ class DriverServicesViewModel(application:Application):AndroidViewModel(applicat
         val activeSession = session ?: return@work
         applyEarnings(api.request("/earnings", token = activeSession.token))
     }
+
+    fun withdrawEarnings(payoutId: String, destinationVersion: Int) = work {
+        val token = session?.token ?: return@work
+        val body = JSONObject().put("payoutId", payoutId).put("destinationVersion", destinationVersion)
+        try {
+            api.request("/payouts", "POST", token, json = body)
+        } catch (error: DriverServiceException) {
+            if (error.code == "DESTINATION_CHANGED") applyEarnings(api.request("/earnings", token = token))
+            throw error
+        }
+        applyEarnings(api.request("/earnings", token = token))
+    }
     fun loadEarlierEarnings() = work {
         val statement = mutable.value.earnings ?: return@work
         val cursor = statement.opt("nextCursor") as? String ?: return@work

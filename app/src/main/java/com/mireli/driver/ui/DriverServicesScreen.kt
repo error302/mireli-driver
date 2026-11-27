@@ -51,6 +51,7 @@ import java.net.URI
 
 private fun JSONArray.objects()=(0 until length()).map {getJSONObject(it)}
 private enum class DriverEntry { Welcome, SignIn, Register }
+private data class Withdrawal(val payoutId: String, val amount: String, val destination: String, val destinationVersion: Int)
 private fun policyLink(raw: String): String? = runCatching {
     URI(raw).takeIf { it.scheme == "https" && it.host != null && it.userInfo == null }?.toASCIIString()
 }.getOrNull()
@@ -109,6 +110,7 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
     var selectedFile by rememberSaveable { mutableStateOf<Uri?>(null) }
     var removeDocumentId by rememberSaveable { mutableStateOf<String?>(null) }
     var showPayoutDetails by rememberSaveable { mutableStateOf(false) }
+    var withdrawal by remember { mutableStateOf<Withdrawal?>(null) }
     var statementPeriod by rememberSaveable { mutableStateOf(StatementPeriod.All) }
     var supportReturnSection by rememberSaveable { mutableIntStateOf(4) }
     val closeSupport = { section = supportReturnSection }
@@ -146,6 +148,7 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
             applicationStep = 0
             expandedDocumentGroup = null
             showPayoutDetails = false
+            withdrawal = null
             statementPeriod = StatementPeriod.All
             supportReturnSection = 4
             entry = DriverEntry.Welcome
@@ -636,7 +639,15 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
                             if (!periodComplete) DepartureNote("Load earlier settlements to see the full period totals.")
                         }
                         itemsIndexed(lines, key = { _, line -> line.getString("id") }) { index, line ->
-                            DepartureSettlement(line, hideBalance, Modifier.staggerIn(index.coerceAtMost(5)))
+                            Column(Modifier.staggerIn(index.coerceAtMost(5))) {
+                                DepartureSettlement(line, hideBalance)
+                                if (line.optBoolean("withdrawable")) {
+                                    TextButton(enabled = !state.loading, onClick = {
+                                        withdrawal = Withdrawal(line.getString("id"), shown(line.getLong("netMinor")),
+                                            statement.getString("destinationMasked"), statement.getJSONObject("destination").getInt("version"))
+                                    }) { Text("Withdraw to M-PESA") }
+                                }
+                            }
                         }
                         if (cursor != null) item {
                             TextButton(onClick = vm::loadEarlierEarnings, enabled = !state.loading) {
@@ -744,6 +755,20 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
         }
     }
     val payoutStatement = state.earnings
+    if (state.signedIn && section == 1) withdrawal?.let { request ->
+        AlertDialog(
+            onDismissRequest = { withdrawal = null },
+            title = { Text("Withdraw earnings?") },
+            text = { Text("Send ${request.amount} to your approved M-PESA number ${request.destination}.") },
+            confirmButton = {
+                TextButton(enabled = !state.loading, onClick = {
+                    withdrawal = null
+                    vm.withdrawEarnings(request.payoutId, request.destinationVersion)
+                }) { Text("Confirm withdrawal") }
+            },
+            dismissButton = { TextButton(onClick = { withdrawal = null }) { Text("Cancel") } },
+        )
+    }
     if (section == 1 && showPayoutDetails && payoutStatement != null) {
         PayoutDestinationDialog(
             statement = payoutStatement,

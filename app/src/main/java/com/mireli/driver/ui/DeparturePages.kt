@@ -193,7 +193,8 @@ internal fun String.readableStatus(): String = replace('_', ' ').replaceFirstCha
 
 internal fun String.settlementLabel(): String = when (this) {
     "completed" -> "Paid"
-    "queued", "processing" -> "Pending"
+    "queued" -> "Pending"
+    "processing" -> "Transfer processing"
     "ambiguous", "needs_review" -> "Needs review"
     else -> readableStatus()
 }
