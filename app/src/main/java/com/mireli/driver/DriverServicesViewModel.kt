@@ -10,6 +10,12 @@ import com.mireli.driver.domain.GeoPoint
 import com.mireli.driver.domain.DriverDestination
 import com.mireli.driver.domain.DriverRoute
 import com.mireli.driver.domain.SgrTimetable
+import com.mireli.driver.domain.WalletLine
+import com.mireli.driver.domain.WalletPage
+import com.mireli.driver.domain.WalletSnapshot
+import com.mireli.driver.domain.WalletStatement
+import com.mireli.driver.domain.WalletSummary
+import com.mireli.driver.domain.WithdrawalStatus
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -27,7 +33,16 @@ data class DriverServiceState(val loading:Boolean=true,val signedIn:Boolean=fals
     val airportTransfers: JSONObject? = null,
     val documentUpload: DocumentUpload? = null, val destinationSearchOpen: Boolean = false, val satelliteOpen: Boolean = false,
     val trackingOpen: Boolean = false, val supportPhone: String? = null, val supportDraft: SupportDraft = SupportDraft(),
-    val supportError: String? = null)
+    val supportError: String? = null,
+    // Driver wallet. Every amount comes from the server ledger; the app never
+    // derives a balance of its own.
+    val wallet: WalletSnapshot? = null, val walletSummary: WalletSummary? = null,
+    val walletLines: List<WalletLine> = emptyList(), val walletNextCursor: String? = null,
+    val walletSyncedAt: Long? = null, val walletStale: Boolean = false,
+    val walletLoading: Boolean = false, val walletError: String? = null,
+    val walletFilterType: String? = null, val walletFilterDays: Int? = null,
+    val withdrawalStatus: WithdrawalStatus? = null, val withdrawalSubmitting: Boolean = false,
+    val walletStatement: WalletStatement? = null, val walletStatementLoading: Boolean = false)
 internal data class TrainSchedule(
     val services: List<SgrTimetable.Service>? = null,
     val loading: Boolean = false,
@@ -277,6 +292,12 @@ class DriverServicesViewModel(application:Application):AndroidViewModel(applicat
             loadSection("/onboarding") { mutable.value = mutable.value.copy(onboarding = it) }
             loadSection("/support") { mutable.value = mutable.value.copy(support = it, supportError = null) }
             loadSection("/earnings", ::applyEarnings)
+            loadSection("/wallet") { snapshot ->
+                val parsed = WalletSnapshot.fromJson(snapshot)
+                mutable.value = mutable.value.copy(wallet = parsed, walletSyncedAt = System.currentTimeMillis(),
+                    walletStale = false, walletError = null)
+                cacheWallet(snapshot, null)
+            }
         }
         failure?.let { throw it }
     }
@@ -410,6 +431,175 @@ class DriverServicesViewModel(application:Application):AndroidViewModel(applicat
         }
         applyEarnings(api.request("/earnings", token = token))
     }
+    private val walletPrefs get() = getApplication<Application>().getSharedPreferences("driver_wallet", android.content.Context.MODE_PRIVATE)
+    private var walletJob: Job? = null
+
+    private fun cacheWallet(snapshot: JSONObject, summary: JSONObject?) {
+        val editor = walletPrefs.edit().putString("snapshot", snapshot.toString())
+            .putLong("syncedAt", System.currentTimeMillis())
+        summary?.let { editor.putString("summary", it.toString()) }
+        editor.apply()
+    }
+
+    /** The last server snapshot, so a driver on a bad connection still sees an
+     *  honest, timestamped, read-only copy instead of a zero balance. */
+    private fun cachedWallet(): Pair<WalletSnapshot, WalletSummary?>? = runCatching {
+        val raw = walletPrefs.getString("snapshot", null) ?: return@runCatching null
+        val summary = walletPrefs.getString("summary", null)?.let { WalletSummary.fromJson(JSONObject(it)) }
+        WalletSnapshot.fromJson(JSONObject(raw)) to summary
+    }.getOrNull()
+
+    private fun walletQuery(type: String?, days: Int?): String {
+        val parts = mutableListOf<String>()
+        if (type != null) parts += "type=${Uri.encode(type)}"
+        if (days != null) parts += "from=${java.time.LocalDate.now().minusDays(days.toLong())}"
+        return if (parts.isEmpty()) "" else "?" + parts.joinToString("&")
+    }
+
+    fun refreshWallet() {
+        val activeSession = session ?: return
+        if (walletJob?.isActive == true) return
+        val type = mutable.value.walletFilterType
+        val days = mutable.value.walletFilterDays
+        walletJob = viewModelScope.launch {
+            mutable.value = mutable.value.copy(walletLoading = true, walletError = null)
+            try {
+                val snapshot = api.request("/wallet", token = activeSession.token)
+                val summary = runCatching {
+                    api.request("/wallet/summary?period=month", token = activeSession.token)
+                }.getOrNull()
+                val page = api.request("/wallet/transactions${walletQuery(type, days)}", token = activeSession.token)
+                if (session !== activeSession) return@launch
+                mutable.value = mutable.value.copy(
+                    wallet = WalletSnapshot.fromJson(snapshot),
+                    walletSummary = summary?.let { WalletSummary.fromJson(it) } ?: mutable.value.walletSummary,
+                    walletLines = WalletPage.fromJson(page).lines,
+                    walletNextCursor = WalletPage.fromJson(page).nextCursor,
+                    walletSyncedAt = System.currentTimeMillis(), walletStale = false,
+                    walletError = null, walletLoading = false,
+                )
+                cacheWallet(snapshot, summary)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (session !== activeSession) return@launch
+                if ((error as? DriverServiceException)?.sessionRejected == true) {
+                    clearSession("Your session expired. Sign in again.")
+                    return@launch
+                }
+                val cached = cachedWallet()
+                val syncedAt = walletPrefs.getLong("syncedAt", 0L).takeIf { it > 0 }
+                mutable.value = mutable.value.copy(
+                    wallet = mutable.value.wallet ?: cached?.first,
+                    walletSummary = mutable.value.walletSummary ?: cached?.second,
+                    walletSyncedAt = mutable.value.walletSyncedAt ?: syncedAt,
+                    walletStale = mutable.value.wallet != null || cached != null,
+                    walletLoading = false,
+                    walletError = error.message ?: "Your wallet could not be refreshed. Check your connection.",
+                )
+            }
+        }
+    }
+
+    fun loadMoreWallet() {
+        val cursor = mutable.value.walletNextCursor ?: return
+        val activeSession = session ?: return
+        if (mutable.value.walletLoading) return
+        viewModelScope.launch {
+            mutable.value = mutable.value.copy(walletLoading = true, walletError = null)
+            try {
+                val page = WalletPage.fromJson(api.request(
+                    "/wallet/transactions${walletQuery(mutable.value.walletFilterType, mutable.value.walletFilterDays)}${if (walletQuery(mutable.value.walletFilterType, mutable.value.walletFilterDays).isEmpty()) "?" else "&"}cursor=${Uri.encode(cursor)}",
+                    token = activeSession.token,
+                ))
+                if (session !== activeSession) return@launch
+                val seen = mutable.value.walletLines.map { it.id }.toSet()
+                mutable.value = mutable.value.copy(
+                    walletLines = mutable.value.walletLines + page.lines.filterNot { it.id in seen },
+                    walletNextCursor = page.nextCursor, walletLoading = false,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (session === activeSession) {
+                    mutable.value = mutable.value.copy(walletLoading = false,
+                        walletError = error.message ?: "Earlier transactions could not be loaded.")
+                }
+            }
+        }
+    }
+
+    fun filterWallet(type: String?, days: Int?) {
+        mutable.value = mutable.value.copy(walletFilterType = type, walletFilterDays = days)
+        refreshWallet()
+    }
+
+    /** Submit one withdrawal. The idempotency key is generated once by the
+     *  confirmation sheet and reused on retry, so a flaky connection can never
+     *  create a second payout. */
+    fun submitWalletWithdrawal(amountMinor: Long, clientRequestId: String) {
+        val activeSession = session ?: return
+        if (mutable.value.withdrawalSubmitting) return
+        mutable.value = mutable.value.copy(withdrawalSubmitting = true, walletError = null)
+        viewModelScope.launch {
+            try {
+                val response = api.request("/wallet/withdrawals", "POST", activeSession.token,
+                    json = JSONObject().put("amountMinor", amountMinor).put("clientRequestId", clientRequestId))
+                if (session !== activeSession) return@launch
+                val withdrawal = response.getJSONObject("withdrawal")
+                mutable.value = mutable.value.copy(
+                    withdrawalSubmitting = false,
+                    withdrawalStatus = WithdrawalStatus(
+                        reference = withdrawal.optString("reference"),
+                        status = withdrawal.optString("status"),
+                        amountMinor = withdrawal.optLong("amountMinor"),
+                        failureReason = withdrawal.optString("failureReason").takeIf { it.isNotBlank() && it != "null" },
+                    ),
+                )
+                refreshWallet()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (session !== activeSession) return@launch
+                if ((error as? DriverServiceException)?.sessionRejected == true) {
+                    clearSession("Your session expired. Sign in again.")
+                    return@launch
+                }
+                mutable.value = mutable.value.copy(withdrawalSubmitting = false,
+                    walletError = error.message ?: "The withdrawal could not be submitted. Your balance is unchanged.")
+                refreshWallet()
+            }
+        }
+    }
+
+    fun clearWithdrawalStatus() { mutable.value = mutable.value.copy(withdrawalStatus = null) }
+
+    fun dismissWalletError() { mutable.value = mutable.value.copy(walletError = null) }
+
+    fun loadWalletStatement() {
+        val activeSession = session ?: return
+        if (mutable.value.walletStatementLoading) return
+        mutable.value = mutable.value.copy(walletStatementLoading = true, walletError = null)
+        viewModelScope.launch {
+            try {
+                val statement = api.request("/wallet/statement", token = activeSession.token)
+                if (session === activeSession) {
+                    mutable.value = mutable.value.copy(walletStatement = WalletStatement.fromJson(statement),
+                        walletStatementLoading = false)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (session === activeSession) {
+                    mutable.value = mutable.value.copy(walletStatementLoading = false,
+                        walletError = error.message ?: "Your statement could not be prepared.")
+                }
+            }
+        }
+    }
+
+    fun dismissWalletStatement() { mutable.value = mutable.value.copy(walletStatement = null) }
+
     fun loadEarlierEarnings() = work {
         val statement = mutable.value.earnings ?: return@work
         val cursor = statement.opt("nextCursor") as? String ?: return@work

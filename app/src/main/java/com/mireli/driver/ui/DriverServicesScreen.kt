@@ -51,7 +51,6 @@ import java.net.URI
 
 private fun JSONArray.objects()=(0 until length()).map {getJSONObject(it)}
 private enum class DriverEntry { Welcome, SignIn, Register }
-private data class Withdrawal(val payoutId: String, val amount: String, val destination: String, val destinationVersion: Int)
 private fun policyLink(raw: String): String? = runCatching {
     URI(raw).takeIf { it.scheme == "https" && it.host != null && it.userInfo == null }?.toASCIIString()
 }.getOrNull()
@@ -110,8 +109,9 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
     var selectedFile by rememberSaveable { mutableStateOf<Uri?>(null) }
     var removeDocumentId by rememberSaveable { mutableStateOf<String?>(null) }
     var showPayoutDetails by rememberSaveable { mutableStateOf(false) }
-    var withdrawal by remember { mutableStateOf<Withdrawal?>(null) }
-    var statementPeriod by rememberSaveable { mutableStateOf(StatementPeriod.All) }
+    var walletLine by remember { mutableStateOf<com.mireli.driver.domain.WalletLine?>(null) }
+    var showWithdrawalSheet by rememberSaveable { mutableStateOf(false) }
+    var showStatementSheet by rememberSaveable { mutableStateOf(false) }
     var supportReturnSection by rememberSaveable { mutableIntStateOf(4) }
     val closeSupport = { section = supportReturnSection }
     fun openSupport(category: String? = null, message: String? = null) {
@@ -125,7 +125,7 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
     LaunchedEffect(state.signedIn, section) {
         if (state.signedIn && section in listOf(1, 2)) {
             vm.state.first { !it.loading }
-            if (section == 2) vm.refreshSupport() else vm.refreshEarnings()
+            if (section == 2) vm.refreshSupport() else vm.refreshWallet()
         }
     }
     var previouslySignedIn by remember {mutableStateOf(false)}
@@ -148,8 +148,9 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
             applicationStep = 0
             expandedDocumentGroup = null
             showPayoutDetails = false
-            withdrawal = null
-            statementPeriod = StatementPeriod.All
+            walletLine = null
+            showWithdrawalSheet = false
+            showStatementSheet = false
             supportReturnSection = 4
             entry = DriverEntry.Welcome
         }
@@ -333,7 +334,7 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
                     listOf(
                         4 to ("Home" to MireliIcons.Home),
                         3 to ("Trips" to MireliIcons.CarFront),
-                        1 to ("Earnings" to MireliIcons.AccountBalanceWallet),
+                        1 to ("Wallet" to MireliIcons.AccountBalanceWallet),
                         0 to ("Account" to MireliIcons.PersonOutline),
                     ).forEach { (target, item) ->
                         NavigationBarItem(
@@ -361,7 +362,7 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
         LaunchedEffect(state.loading) { if (refreshing && !state.loading) refreshing = false }
         PullToRefreshBox(
             isRefreshing = refreshing,
-            onRefresh = { if (!refreshing) { refreshing = true; vm.refresh(); vm.loadProfilePhoto() } },
+            onRefresh = { if (!refreshing) { refreshing = true; vm.refresh(); vm.loadProfilePhoto(); vm.refreshWallet() } },
             modifier = Modifier.fillMaxSize().padding(padding),
         ) {
         LazyColumn(Modifier.fillMaxSize().imePadding().testTag("driver_service_list"),state=listState,contentPadding=PaddingValues(start=MireliDesign.Space.md,end=MireliDesign.Space.md,top=MireliDesign.Space.md,bottom=MireliDesign.Space.md + 24.dp),verticalArrangement=Arrangement.spacedBy(if (guidedApplication) MireliDesign.Space.md else MireliDesign.Space.sm)) {
@@ -377,7 +378,7 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
                 // Refresh is swipe-down; the light/dark switch now lives on the Home header.
                 DriverSectionHeader("Account")
             }
-            if (section == 1) item { DriverSectionHeader("Earnings") }
+            if (section == 1) item { DriverSectionHeader("Wallet", "Verified earnings and M-PESA payouts") }
             if(section==3)item {
                 DriverSectionHeader("Trips", "Departure times · EAT") {
                     IconButton(onClick = { navTarget = NavTarget(null, null) },
@@ -585,80 +586,26 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
                         DepartureButton(onClick={vm.submit(accepted)},enabled=canEdit&&policiesAvailable&&accepted&&applicationStatus in listOf("draft","changes_requested")&&(!guidedApplication || reviewReady),modifier=Modifier.fillMaxWidth()){Text("Submit for compliance review")}
                     }}
                 }else if(section==1) {
-                    fun shown(minor:Long):String=if(hideBalance)"KSh ••••" else money(minor)
-                    val statementNow = (state.earnings?.opt("serverTime") as? String)
-                        ?.let { runCatching { java.time.Instant.parse(it) }.getOrNull() } ?: java.time.Instant.now()
-                    state.earnings?.let { statement ->
-                        val allLines = statement.getJSONArray("lines").objects()
-                        val cursor = statement.opt("nextCursor") as? String
-                        val allTime = statementPeriod == StatementPeriod.All
-                        val lines = allLines.filter { statementPeriod.includes(it, statementNow) }
-                        val periodTotals = statement.optJSONObject("periodTotals")
-                            ?.optJSONArray(statementPeriod.name.lowercase())?.objects()
-                        val periodComplete = allTime || periodTotals != null || cursor == null
-                        val totals = if (allTime) statement.getJSONArray("totals").objects() else periodTotals ?: lines
-                        val paid = totals.filter { it.getString("status") == "completed" }.sumOf { it.getLong("netMinor") }
-                        item {
-                            EarningsOverview(
-                                paid = if (periodComplete) shown(paid) else "—",
-                                period = statementPeriod,
-                                onPeriodChange = { statementPeriod = it },
-                                hidden = hideBalance,
-                                onToggleBalance = {
-                                    hideBalance = !hideBalance
-                                    earningsPrefs.edit().putBoolean("hideBalance", hideBalance).apply()
-                                },
-                                onPayoutDetails = { showPayoutDetails = true },
-                                payoutStatus = statement.getJSONObject("destination").getString("status").let { status ->
-                                    when (status) {
-                                        "approved" -> (statement.opt("destinationMasked") as? String)
-                                            ?.takeIf { it.isNotBlank() }?.let { "M-Pesa payout number $it" } ?: "M-Pesa payout details approved"
-                                        "not_configured" -> "Set up your M-Pesa payout number"
-                                        "pending", "pending_review" -> "M-Pesa payout details in review"
-                                        "rejected" -> "M-Pesa payout details need attention"
-                                        else -> "M-Pesa · ${status.readableStatus()}"
-                                    }
-                                },
-                                onPayoutSupport = { openSupport("payout") },
-                            )
-                        }
-                        val pendingTotals = totals.filterNot { it.getString("status") == "completed" }
-                            .groupBy { it.getString("status").settlementLabel() }
-                        if (periodComplete && pendingTotals.isNotEmpty()) item {
-                            Column(verticalArrangement = Arrangement.spacedBy(MireliDesign.Space.xs)) {
-                                DepartureSection("Unsettled earnings")
-                                pendingTotals.forEach { (status, rows) ->
-                                    DepartureValueRow(status, shown(rows.sumOf { it.getLong("netMinor") }))
-                                }
-                            }
-                        }
-                        item {
-                            DepartureSection("Settlements")
-                            activityTimestamp(statement.optString("serverTime"))?.let { DepartureNote("Updated $it") }
-                            if (lines.isEmpty() && periodComplete && totals.isEmpty()) DepartureNote("No settlements for this period.")
-                            if (!periodComplete) DepartureNote("Load earlier settlements to see the full period totals.")
-                        }
-                        itemsIndexed(lines, key = { _, line -> line.getString("id") }) { index, line ->
-                            Column(Modifier.staggerIn(index.coerceAtMost(5))) {
-                                DepartureSettlement(line, hideBalance)
-                                if (line.optBoolean("withdrawable")) {
-                                    TextButton(enabled = !state.loading, onClick = {
-                                        withdrawal = Withdrawal(line.getString("id"), shown(line.getLong("netMinor")),
-                                            statement.getString("destinationMasked"), statement.getJSONObject("destination").getInt("version"))
-                                    }) { Text("Withdraw to M-PESA") }
-                                }
-                            }
-                        }
-                        if (cursor != null) item {
-                            TextButton(onClick = vm::loadEarlierEarnings, enabled = !state.loading) {
-                                Text("Load earlier settlements")
-                            }
-                        }
-                    }
-                    if (state.earnings == null) item {
-                        DepartureNote(if (state.loading) "Loading your statement…" else "Refresh to load your statement.")
-                        if (!state.loading) TextButton(onClick = vm::refreshEarnings) { Text("Refresh earnings") }
-                    }
+                    driverWalletItems(
+                        state = state,
+                        hidden = hideBalance,
+                        onToggleHidden = {
+                            hideBalance = !hideBalance
+                            earningsPrefs.edit().putBoolean("hideBalance", hideBalance).apply()
+                        },
+                        onRefresh = vm::refreshWallet,
+                        onLoadMore = vm::loadMoreWallet,
+                        onFilter = { type, days -> vm.filterWallet(type, days) },
+                        onWithdraw = { showWithdrawalSheet = true },
+                        onPayoutDetails = { showPayoutDetails = true },
+                        onStatement = {
+                            showStatementSheet = true
+                            vm.loadWalletStatement()
+                        },
+                        onOpenLine = { walletLine = it },
+                        onDismissError = vm::dismissWalletError,
+                        onDismissWithdrawal = vm::clearWithdrawalStatus,
+                    )
                 }else if(section==3) {
                     val allTrips=state.trips?.getJSONArray("trips")?.objects()?:emptyList()
                     val visibleTrips=if(tripHistory)allTrips.filterNot{it.isActiveTransfer()} else
@@ -755,19 +702,27 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
         }
     }
     val payoutStatement = state.earnings
-    if (state.signedIn && section == 1) withdrawal?.let { request ->
-        AlertDialog(
-            onDismissRequest = { withdrawal = null },
-            title = { Text("Withdraw earnings?") },
-            text = { Text("Send ${request.amount} to your approved M-PESA number ${request.destination}.") },
-            confirmButton = {
-                TextButton(enabled = !state.loading, onClick = {
-                    withdrawal = null
-                    vm.withdrawEarnings(request.payoutId, request.destinationVersion)
-                }) { Text("Confirm withdrawal") }
-            },
-            dismissButton = { TextButton(onClick = { withdrawal = null }) { Text("Cancel") } },
-        )
+    if (state.signedIn && section == 1 && showWithdrawalSheet) {
+        state.wallet?.let { wallet ->
+            WithdrawalSheet(
+                wallet = wallet,
+                submitting = state.withdrawalSubmitting,
+                onDismiss = { showWithdrawalSheet = false },
+                onSubmit = { amountMinor, requestId ->
+                    showWithdrawalSheet = false
+                    vm.submitWalletWithdrawal(amountMinor, requestId)
+                },
+            )
+        }
+    }
+    if (state.signedIn && section == 1 && showStatementSheet) {
+        WalletStatementSheet(statement = state.walletStatement, onDismiss = {
+            showStatementSheet = false
+            vm.dismissWalletStatement()
+        })
+    }
+    walletLine?.let { line ->
+        WalletLineSheet(line = line, hidden = hideBalance) { walletLine = null }
     }
     if (section == 1 && showPayoutDetails && payoutStatement != null) {
         PayoutDestinationDialog(
