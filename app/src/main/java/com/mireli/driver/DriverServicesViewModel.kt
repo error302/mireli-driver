@@ -452,17 +452,20 @@ class DriverServicesViewModel(application:Application):AndroidViewModel(applicat
     private fun walletQuery(type: String?, days: Int?): String {
         val parts = mutableListOf<String>()
         if (type != null) parts += "type=${Uri.encode(type)}"
-        if (days != null) parts += "from=${java.time.LocalDate.now().minusDays(days.toLong())}"
+        if (days != null) parts += "from=${java.time.LocalDate.now(java.time.ZoneId.of("Africa/Nairobi")).minusDays(days.toLong())}"
         return if (parts.isEmpty()) "" else "?" + parts.joinToString("&")
     }
 
-    fun refreshWallet() {
+    fun refreshWallet() = refreshWallet(clearError = true)
+
+    private fun refreshWallet(clearError: Boolean) {
         val activeSession = session ?: return
         if (walletJob?.isActive == true) return
         val type = mutable.value.walletFilterType
         val days = mutable.value.walletFilterDays
         walletJob = viewModelScope.launch {
-            mutable.value = mutable.value.copy(walletLoading = true, walletError = null)
+            mutable.value = mutable.value.copy(walletLoading = true,
+                walletError = if (clearError) null else mutable.value.walletError)
             try {
                 val snapshot = api.request("/wallet", token = activeSession.token)
                 val summary = runCatching {
@@ -476,7 +479,7 @@ class DriverServicesViewModel(application:Application):AndroidViewModel(applicat
                     walletLines = WalletPage.fromJson(page).lines,
                     walletNextCursor = WalletPage.fromJson(page).nextCursor,
                     walletSyncedAt = System.currentTimeMillis(), walletStale = false,
-                    walletError = null, walletLoading = false,
+                    walletError = if (clearError) null else mutable.value.walletError, walletLoading = false,
                 )
                 cacheWallet(snapshot, summary)
             } catch (cancelled: CancellationException) {
@@ -504,15 +507,17 @@ class DriverServicesViewModel(application:Application):AndroidViewModel(applicat
     fun loadMoreWallet() {
         val cursor = mutable.value.walletNextCursor ?: return
         val activeSession = session ?: return
+        val type = mutable.value.walletFilterType
+        val days = mutable.value.walletFilterDays
         if (mutable.value.walletLoading) return
         viewModelScope.launch {
             mutable.value = mutable.value.copy(walletLoading = true, walletError = null)
             try {
                 val page = WalletPage.fromJson(api.request(
-                    "/wallet/transactions${walletQuery(mutable.value.walletFilterType, mutable.value.walletFilterDays)}${if (walletQuery(mutable.value.walletFilterType, mutable.value.walletFilterDays).isEmpty()) "?" else "&"}cursor=${Uri.encode(cursor)}",
+                    "/wallet/transactions${walletQuery(type, days)}${if (walletQuery(type, days).isEmpty()) "?" else "&"}cursor=${Uri.encode(cursor)}",
                     token = activeSession.token,
                 ))
-                if (session !== activeSession) return@launch
+                if (session !== activeSession || mutable.value.walletFilterType != type || mutable.value.walletFilterDays != days) return@launch
                 val seen = mutable.value.walletLines.map { it.id }.toSet()
                 mutable.value = mutable.value.copy(
                     walletLines = mutable.value.walletLines + page.lines.filterNot { it.id in seen },
@@ -521,7 +526,7 @@ class DriverServicesViewModel(application:Application):AndroidViewModel(applicat
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                if (session === activeSession) {
+                if (session === activeSession && mutable.value.walletFilterType == type && mutable.value.walletFilterDays == days) {
                     mutable.value = mutable.value.copy(walletLoading = false,
                         walletError = error.message ?: "Earlier transactions could not be loaded.")
                 }
@@ -530,7 +535,10 @@ class DriverServicesViewModel(application:Application):AndroidViewModel(applicat
     }
 
     fun filterWallet(type: String?, days: Int?) {
-        mutable.value = mutable.value.copy(walletFilterType = type, walletFilterDays = days)
+        if (type == mutable.value.walletFilterType && days == mutable.value.walletFilterDays) return
+        walletJob?.cancel()
+        mutable.value = mutable.value.copy(walletFilterType = type, walletFilterDays = days,
+            walletLines = emptyList(), walletNextCursor = null)
         refreshWallet()
     }
 
@@ -540,6 +548,10 @@ class DriverServicesViewModel(application:Application):AndroidViewModel(applicat
     fun submitWalletWithdrawal(amountMinor: Long, clientRequestId: String) {
         val activeSession = session ?: return
         if (mutable.value.withdrawalSubmitting) return
+        if (mutable.value.walletStale || mutable.value.walletLoading) {
+            mutable.value = mutable.value.copy(walletError = "Refresh your wallet before withdrawing.")
+            return
+        }
         mutable.value = mutable.value.copy(withdrawalSubmitting = true, walletError = null)
         viewModelScope.launch {
             try {
@@ -566,8 +578,8 @@ class DriverServicesViewModel(application:Application):AndroidViewModel(applicat
                     return@launch
                 }
                 mutable.value = mutable.value.copy(withdrawalSubmitting = false,
-                    walletError = error.message ?: "The withdrawal could not be submitted. Your balance is unchanged.")
-                refreshWallet()
+                    walletError = error.message ?: "The withdrawal could not be confirmed. Check its status before retrying.")
+                refreshWallet(clearError = false)
             }
         }
     }
