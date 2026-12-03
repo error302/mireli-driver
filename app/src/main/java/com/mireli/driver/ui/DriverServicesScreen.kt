@@ -378,7 +378,14 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
                 // Refresh is swipe-down; the light/dark switch now lives on the Home header.
                 DriverSectionHeader("Account")
             }
-            if (section == 1) item { DriverSectionHeader("Wallet", "Verified earnings and M-PESA payouts") }
+            if (section == 1) item {
+                DriverSectionHeader("Wallet") {
+                    IconButton(onClick = vm::refreshWallet, enabled = !state.walletLoading,
+                        modifier = Modifier.size(MireliDesign.TouchTarget)) {
+                        Icon(MireliIcons.Refresh, "Refresh wallet", tint = MaterialTheme.colorScheme.secondary)
+                    }
+                }
+            }
             if(section==3)item {
                 DriverSectionHeader("Trips", "Departure times · EAT") {
                     IconButton(onClick = { navTarget = NavTarget(null, null) },
@@ -401,7 +408,7 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
             if(onClose!=null)item {TextButton(onClick=onClose){Text("Back to preview")}}
             if(BuildConfig.DRIVER_SERVICE_TEST)item {Card {Text("STAGING · Simulated sign-in and payouts",Modifier.padding(16.dp))}}
             if(state.loading)item {LinearProgressIndicator(Modifier.fillMaxWidth())}
-            state.error?.let {error->item {Card(colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.errorContainer)){Text(error,Modifier.padding(16.dp),color=MaterialTheme.colorScheme.onErrorContainer)}} }
+            if (section != 1) state.error?.let {error->item {Card(colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.errorContainer)){Text(error,Modifier.padding(16.dp),color=MaterialTheme.colorScheme.onErrorContainer)}} }
                 if (section == 3 || section == 4) {
                     if (state.pendingTripAction) item {
                         Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.small) {
@@ -701,22 +708,27 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
         }
         }
     }
+    LaunchedEffect(state.withdrawalStatus) {
+        if (state.withdrawalStatus != null) showWithdrawalSheet = false
+    }
     val payoutStatement = state.earnings
     if (state.signedIn && section == 1 && showWithdrawalSheet) {
         state.wallet?.let { wallet ->
             WithdrawalSheet(
                 wallet = wallet,
                 submitting = state.withdrawalSubmitting,
+                current = !state.walletStale && !state.walletLoading,
+                error = state.walletError,
                 onDismiss = { showWithdrawalSheet = false },
                 onSubmit = { amountMinor, requestId ->
-                    showWithdrawalSheet = false
                     vm.submitWalletWithdrawal(amountMinor, requestId)
                 },
             )
         }
     }
     if (state.signedIn && section == 1 && showStatementSheet) {
-        WalletStatementSheet(statement = state.walletStatement, onDismiss = {
+        WalletStatementSheet(statement = state.walletStatement, hidden = hideBalance,
+            error = state.walletError, onDismiss = {
             showStatementSheet = false
             vm.dismissWalletStatement()
         })

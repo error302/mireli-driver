@@ -178,12 +178,7 @@ internal fun DepartureSettlement(line: JSONObject, hideBalance: Boolean, modifie
         },
     ) {
         Column {
-            DepartureValueRow("Gross fare", shown("grossMinor"))
-            if (line.optLong("surchargeMinor") != 0L) DepartureNote("Gross includes ${shown("surchargeMinor")} for home pickup.")
-            DepartureValueRow("Less commission", shown("commissionMinor"))
-            val platformFee = if (hideBalance) "KSh ••••" else money(line.optLong("platformFeeMinor"))
-            DepartureValueRow("Less platform fee", platformFee)
-            DepartureValueRow("Net payout", shown("netMinor"))
+            DepartureValueRow("Your earnings", shown("netMinor"))
             line.optString("failureReason").takeIf { it.isNotBlank() && it != "null" }?.let { DepartureNote(it) }
         }
     }

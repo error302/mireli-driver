@@ -249,6 +249,7 @@ data class WalletStatement(
     val trips: Int,
     val statementReference: String,
     val generatedAt: String?,
+    val netCreditedMinor: Long? = null,
 ) {
     companion object {
         fun fromJson(json: JSONObject): WalletStatement {
@@ -267,6 +268,7 @@ data class WalletStatement(
                 trips = totals.optInt("trips"),
                 statementReference = json.optString("statementReference"),
                 generatedAt = json.stringOrNull("generatedAt"),
+                netCreditedMinor = totals.longOrNull("netCreditedMinor"),
             )
         }
     }

@@ -199,8 +199,9 @@ class DeparturePagesTest {
         rule.setContent { MireliTheme { Surface { Column { DepartureSettlement(line, hidden.value) } } } }
         rule.onNodeWithText("Paid").assertIsDisplayed()
         rule.onNodeWithText("M-Pesa settlement").performClick()
-        rule.onNodeWithText("Gross fare").assertIsDisplayed()
+        rule.onNodeWithText("Your earnings").assertIsDisplayed()
+        rule.onNodeWithText("Less commission").assertDoesNotExist()
         rule.runOnIdle { hidden.value = true }
-        rule.onAllNodesWithText("KSh ••••").assertCountEquals(5)
+        rule.onAllNodesWithText("KSh ••••").assertCountEquals(2)
     }
 }
