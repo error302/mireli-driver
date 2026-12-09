@@ -16,6 +16,8 @@ data class DriverRoute(
     val durationSeconds: Int,
     val maneuvers: List<RouteManeuver>,
     val includesFerry: Boolean? = null,
+    /** The service could not find a road-only route and returned the ferry route. */
+    val ferryAvoidanceFailed: Boolean = false,
 ) {
     companion object {
         fun fromJson(json:JSONObject):DriverRoute {
@@ -39,7 +41,8 @@ data class DriverRoute(
                     m.getInt("durationSeconds").coerceAtLeast(0),m.getInt("beginShapeIndex").coerceIn(0,geometry.lastIndex),m.getInt("endShapeIndex").coerceIn(0,geometry.lastIndex))
             }}
             return DriverRoute(geometry, json.getInt("distanceMeters").coerceAtLeast(0),
-                json.getInt("durationSeconds").coerceAtLeast(0), maneuvers, json.opt("includesFerry") as? Boolean)
+                json.getInt("durationSeconds").coerceAtLeast(0), maneuvers, json.opt("includesFerry") as? Boolean,
+                json.optBoolean("ferryAvoidanceFailed", false))
         }
     }
 }

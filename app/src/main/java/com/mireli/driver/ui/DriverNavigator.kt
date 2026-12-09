@@ -304,11 +304,31 @@ internal fun DriverNavigationScreen(
                 } catch (error: Exception) {
                     if (previewStop === target && routeAttempt == attempt) {
                         val noFerryFree = (error as? DriverServiceException)?.code == "NO_FERRY_FREE_ROUTE"
-                        ferryFreeRouteUnavailable = noFerryFree
-                        routeError = error.message?.take(160) ?: "Directions are unavailable."
-                        // No silent ferry fallback: with "Avoid ferries" on, the sheet
-                        // offers "Use the ferry route" and only that explicit tap sets
-                        // ferryRouteAllowed. Otherwise the toggle would be decoration.
+                        if (noFerryFree && !ferryRouteAllowed) {
+                            // Older services fail the preview rather than returning the ferry
+                            // route. Retry once with the ferry allowed; the route stays
+                            // labelled as ferry-only instead of a dead end.
+                            ferryRouteAllowed = true
+                            ferryFreeRouteUnavailable = false
+                            try {
+                                val retry = onDestinationRoute(point, GeoPoint(target.latitude, target.longitude), false)
+                                if (previewStop === target && routeAttempt == attempt) {
+                                    routeState = retry
+                                    offRouteSamples = 0
+                                    usedFerryFallback = retry.includesFerry == true
+                                }
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (retryError: Exception) {
+                                if (previewStop === target && routeAttempt == attempt) {
+                                    ferryFreeRouteUnavailable = true
+                                    routeError = retryError.message?.take(160) ?: "Directions are unavailable."
+                                }
+                            }
+                        } else {
+                            ferryFreeRouteUnavailable = noFerryFree
+                            routeError = error.message?.take(160) ?: "Directions are unavailable."
+                        }
                     }
                 } finally {
                     if (previewStop === target && routeAttempt == attempt) loading = false
@@ -596,6 +616,7 @@ internal fun DriverNavigationScreen(
             includesFerry = route?.includesFerry == true,
             avoidFerries = avoidFerries,
             ferryFallback = usedFerryFallback,
+            ferryAvoidanceFailed = route?.ferryAvoidanceFailed == true,
             hasRouteError = guidanceError != null,
             onToggleFerryPreference = if (simulated == null && destination != null &&
                 (onRequestRoute != null || onDestinationRoute != null)) {
@@ -674,6 +695,7 @@ private fun NavigationSheet(
     includesFerry: Boolean,
     avoidFerries: Boolean,
     ferryFallback: Boolean = false,
+    ferryAvoidanceFailed: Boolean = false,
     hasRouteError: Boolean = false,
     onToggleFerryPreference: (() -> Unit)?,
     onOpenMaps: () -> Unit,
@@ -710,15 +732,20 @@ private fun NavigationSheet(
             // of status text on this screen. Repeating "Weak GPS"/"Waiting for GPS" in the
             // sheet as well was the wall-of-text drivers saw.
             if (includesFerry) DepartureNote(
-                if (ferryFallback) "No ferry-free route exists. Showing the ferry route instead."
-                else "Includes a ferry crossing"
+                when {
+                    ferryAvoidanceFailed -> "No ferry-free road route was found. This route includes the ferry."
+                    ferryFallback -> "No ferry-free route exists. Showing the ferry route instead."
+                    else -> "Includes a ferry crossing"
+                }
             )
             onStartGuidance?.let { start ->
                 DepartureButton(onClick = start, modifier = Modifier.fillMaxWidth()) { Text("Start navigation") }
             }
             if (canOpenMaps) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(MireliDesign.Space.xs)) {
-                    if (onToggleFerryPreference != null) {
+                    // Only shown once a ferry route (or a ferry alternative) is actually
+                    // relevant; a normal road route must not mention ferries at all.
+                    if (onToggleFerryPreference != null && (includesFerry || ferryFallback || hasRouteError)) {
                         FilterChip(selected = avoidFerries, onClick = onToggleFerryPreference,
                             enabled = !loading, modifier = Modifier.heightIn(min = MireliDesign.TouchTarget),
                             label = { Text("Avoid ferries") })
