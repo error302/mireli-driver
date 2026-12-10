@@ -149,6 +149,7 @@ class TripBroadcastService : Service(), LocationListener {
         val coarse = checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) ==
             android.content.pm.PackageManager.PERMISSION_GRANTED
         if (!fine && !coarse) {
+            TripTracking.stop(this)
             stopSelf()
             return
         }
@@ -156,14 +157,14 @@ class TripBroadcastService : Service(), LocationListener {
             if (fine) add(LocationManager.GPS_PROVIDER)
             add(LocationManager.NETWORK_PROVIDER)
         }.filter { it in manager.allProviders }
-        if (providers.isEmpty()) {
-            stopSelf()
-            return
-        }
-        for (provider in providers) {
+        val registeredProviders = providers.count { provider ->
             runCatching {
                 manager.requestLocationUpdates(provider, PositionBroadcast.MIN_INTERVAL_MS, 0f, this, Looper.getMainLooper())
-            }
+            }.isSuccess
+        }
+        if (registeredProviders == 0) {
+            TripTracking.stop(this)
+            stopSelf()
         }
     }
 

@@ -1,5 +1,7 @@
 package com.mireli.driver.domain
 
+import org.json.JSONArray
+
 import java.time.Instant
 import java.time.LocalTime
 import java.time.LocalDate
@@ -7,6 +9,19 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class SgrTimetableTest {
+    @Test fun readsTheSameOvernightTrainFromEitherTerminus() {
+        val trains = JSONArray("""[{
+            "name":"Night Train","originCode":"MTM","destCode":"NTM",
+            "originTime":"22:00","destTime":"03:55","destDayOffset":1,"serviceDays":[2]
+        }]""")
+        val mombasa = SgrTimetable.atStation(trains, "MTM").single()
+        val nairobi = SgrTimetable.atStation(trains, "NTM").single()
+        assertEquals(SgrTimetable.Movement.Departure, mombasa.movement)
+        assertEquals(SgrTimetable.Movement.Arrival, nairobi.movement)
+        assertEquals(1L, nairobi.dayOffset)
+        assertEquals("03:55", nairobi.clock.toString())
+        assertEquals(emptyList<SgrTimetable.Service>(), SgrTimetable.atStation(trains, "UNKNOWN"))
+    }
     @Test fun overnightArrivalUsesOriginServiceDay() {
         val fridayNight = SgrTimetable.Service("Night Train", SgrTimetable.Movement.Arrival,
             LocalTime.of(3, 55), 1, setOf(5))

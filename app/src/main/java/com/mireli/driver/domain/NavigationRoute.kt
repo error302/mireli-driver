@@ -17,6 +17,24 @@ data class DriverRoute(
     val maneuvers: List<RouteManeuver>,
     val includesFerry: Boolean? = null,
 ) {
+    fun usesFerry(): Boolean = includesFerry == true || maneuvers.any { maneuver ->
+        val instruction = maneuver.instruction.trim().lowercase()
+        instruction.startsWith("take the ferry") || instruction.startsWith("board the ferry") ||
+            instruction.startsWith("use the ferry") || instruction.startsWith("ferry crossing")
+    } || crossesLikoniFerry()
+
+    private fun crossesLikoniFerry(): Boolean {
+        if (geometry.size < 2) return false
+        return offRouteMetres(this, GeoPoint(-4.08236, 39.66266)) < 75 &&
+            offRouteMetres(this, GeoPoint(-4.080325, 39.66412)) < 75 &&
+            offRouteMetres(this, GeoPoint(-4.07829, 39.66558)) < 75
+    }
+
+    fun missesDongoKundu(origin: GeoPoint, destination: GeoPoint): Boolean =
+        DriverNavigation.dongoKunduWaypoint(origin, destination)?.let { bridge ->
+            offRouteMetres(this, bridge) > 150
+        } == true
+
     companion object {
         fun fromJson(json:JSONObject):DriverRoute {
             val geometry = when (json.optString("provider")) {
@@ -63,7 +81,7 @@ fun decodePolyline6(encoded:String):List<GeoPoint> {
     while(index<encoded.length) {
         latitude+=delta();longitude+=delta()
         val point=GeoPoint(latitude/1_000_000.0,longitude/1_000_000.0)
-        require(point.valid&&point.latitude in -5.2..-2.0&&point.longitude in 38.0..42.2&&points.size<20000)
+        require(point.valid&&point.latitude in -5.2..5.2&&point.longitude in 33.8..42.2&&points.size<20000)
         points+=point
     }
     require(points.size>=2)

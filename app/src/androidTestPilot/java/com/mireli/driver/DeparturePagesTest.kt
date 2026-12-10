@@ -6,11 +6,19 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import com.mireli.driver.ui.DepartureSettlement
+import com.mireli.driver.domain.AirportCommitment
+import com.mireli.driver.ui.AirportCommitmentCard
+import com.mireli.driver.ui.TripCostCalculator
 import com.mireli.driver.ui.DriverDocumentRow
 import com.mireli.driver.ui.EarningsOverview
 import com.mireli.driver.domain.StatementPeriod
@@ -27,9 +35,57 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
+import java.time.Instant
 
 class DeparturePagesTest {
     @get:Rule val rule = createComposeRule()
+
+    @Test fun costCalculatorUsesTheTripPayoutAndEnteredExpenses() {
+        rule.setContent {
+            MireliTheme {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    TripCostCalculator(payoutMinor = 90_000, hidden = false)
+                }
+            }
+        }
+        rule.onNodeWithText("Estimate trip costs").performClick()
+        listOf("Estimated distance (km)" to "20", "Fuel efficiency (km/L)" to "10",
+            "Fuel price (KSh/L)" to "180", "Maintenance (KSh/km, optional)" to "1",
+            "Parking (KSh, optional)" to "40", "Tolls (KSh, optional)" to "30").forEach { (label, value) ->
+            rule.onNode(hasText(label) and hasSetTextAction()).performScrollTo()
+                .performSemanticsAction(SemanticsActions.SetText) { setText -> setText(AnnotatedString(value)) }
+        }
+        rule.onNodeWithText("Estimated operating cost: KSh 450").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithText("Estimated earnings after costs: KSh 450").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test fun airportCardShowsAgreedPickupAndUsesTheBookedCoordinates() {
+        val pickupAt = Instant.parse("2026-12-09T09:00:00Z")
+        val ride = JSONObject("""{
+            "id":"test-ride","status":"confirmed","passengers":2,"flight":"TEST123","luggage":"1 bag",
+            "navigation":{"pickup":{"name":"Test meeting point","lat":-4.0348,"lng":39.5942}}
+        }""")
+        var directions: Uri? = null
+        val handler = object : UriHandler {
+            override fun openUri(uri: String) { directions = Uri.parse(uri) }
+        }
+        rule.setContent {
+            MireliTheme {
+                CompositionLocalProvider(LocalUriHandler provides handler) {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        AirportCommitmentCard(AirportCommitment(ride, pickupAt), pickupAt.minusSeconds(900)) {}
+                    }
+                }
+            }
+        }
+
+        rule.onNodeWithText("Next airport pickup").assertIsDisplayed()
+        rule.onNodeWithText("12:00 EAT", substring = true).assertIsDisplayed()
+        rule.onNodeWithText("Test meeting point").assertIsDisplayed()
+        rule.onNodeWithText("11:45 EAT", substring = true).performScrollTo().assertIsDisplayed()
+        rule.onNodeWithText("Pickup in Google Maps").performScrollTo().performClick()
+        rule.runOnIdle { assertEquals("-4.0348,39.5942", directions?.getQueryParameter("destination")) }
+    }
 
     @Test fun approvedBeneficiaryCanRequestAReplacementNumber() {
         val statement = JSONObject("""{
@@ -129,12 +185,15 @@ class DeparturePagesTest {
                 DriverDocumentRow(requirement, null, null, true, upload.value) { chosen = it }
             } }
         }
+        rule.onNodeWithText("Driving licence *").assertIsDisplayed()
         rule.onNodeWithText("Required · Upload needed").assertIsDisplayed()
         rule.onNodeWithText("Upload").performClick()
         rule.onNodeWithText("Choose file").assertIsNotEnabled()
-        rule.onNodeWithText("Expiry · YYYY-MM-DD").performTextInput("2099-02-30")
+        rule.onNode(hasText("Expiry · YYYY-MM-DD *") and hasSetTextAction())
+            .performSemanticsAction(SemanticsActions.SetText) { it(AnnotatedString("2099-02-30")) }
         rule.onNodeWithText("Enter a valid date that has not passed.").assertIsDisplayed()
-        rule.onNodeWithText("Expiry · YYYY-MM-DD").performTextReplacement("2099-02-28")
+        rule.onNode(hasText("Expiry · YYYY-MM-DD *") and hasSetTextAction())
+            .performSemanticsAction(SemanticsActions.SetText) { it(AnnotatedString("2099-02-28")) }
         rule.onNodeWithText("Choose file").assertIsEnabled().performClick()
         assertEquals("2099-02-28", chosen)
         rule.runOnIdle { upload.value = DocumentUpload("licence", message = "Choose a smaller file.") }

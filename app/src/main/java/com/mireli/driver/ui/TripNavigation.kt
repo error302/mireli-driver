@@ -18,7 +18,9 @@ import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -185,9 +187,9 @@ internal fun openMaps(context:Context,url:String):Boolean {
     }
     var pickupPoints by remember(tripId) { mutableStateOf<Map<String, GeoPoint>>(emptyMap()) }
     var pickupFailed by remember(tripId) { mutableStateOf<Set<String>>(emptySet()) }
-    var pickupFerryAllowed by remember(tripId) { mutableStateOf(false) }
-    var pickupFerryFailed by remember(tripId) { mutableStateOf(false) }
-    var pickupUsedFerry by remember(tripId) { mutableStateOf(false) }
+    var ferryAllowed by remember(tripId) { mutableStateOf(false) }
+    var ferryAvoidanceRequested by remember(tripId) { mutableStateOf(false) }
+    var noFerryFreeRoute by remember(tripId) { mutableStateOf(false) }
     val pickupLabel = if (direction == "TO_TERMINUS") "Pickup" else "Drop-off"
     LaunchedEffect(tripId, pickups.map { it.bookingId }) {
         val corridor = stops.filter { it.valid }.map { GeoPoint(it.latitude, it.longitude) }
@@ -223,9 +225,10 @@ internal fun openMaps(context:Context,url:String):Boolean {
     LaunchedEffect(tripId,selectedStopId) {
         route = null; routeError = null; offRouteSamples = 0; lastRouteRequest = 0L
         routeLoading = false; routeRequestRevision++
-        pickupFerryAllowed = false; pickupFerryFailed = false; pickupUsedFerry = false
+        ferryAllowed = false; ferryAvoidanceRequested = false; noFerryFreeRoute = false
     }
     val target=(stops + pickupStops).firstOrNull{it.id==selectedStopId}?.takeIf{it.valid}
+    val avoidFerries = ferryAvoidanceRequested || DriverNavigation.hasKnownFerryAlternative(currentLocation, target)
     val ordered=DriverNavigation.orderedStops(stops,direction)
     val permissions=rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()){result->
         if (!routingAvailable) return@rememberLauncherForActivityResult
@@ -288,13 +291,32 @@ internal fun openMaps(context:Context,url:String):Boolean {
     val usableGuidanceFix = currentLocation != null && accuracy != null && accuracy <= GUIDANCE_ACCURACY_METRES
     LaunchedEffect(enabled,navigating,locationFix,currentLocation,route,target?.id,routeRequestRevision) {
         val point=currentLocation;val stop=target
-        if(!enabled||!navigating||point==null||stop==null||routeLoading||accuracy==null||accuracy>ROUTE_ORIGIN_ACCURACY_METRES)return@LaunchedEffect
+        if(!enabled||!navigating||point==null||stop==null||routeLoading||noFerryFreeRoute||accuracy==null||accuracy>ROUTE_ORIGIN_ACCURACY_METRES)return@LaunchedEffect
         val currentRoute=route
         val offRoute=currentRoute?.let{distanceMeters(point,it.geometry[nearestRoutePointIndex(it,point)])}?:Double.MAX_VALUE
         offRouteSamples=if(currentRoute!=null && usableGuidanceFix && offRoute>120.0+accuracy)offRouteSamples+1 else 0
         val shouldRequest=currentRoute==null||offRouteSamples>=3
         val now=SystemClock.elapsedRealtime()
         if(shouldRequest&&(lastRouteRequest==0L||now-lastRouteRequest>=30000L)) {
+            val requireFerryFree = avoidFerries && !ferryAllowed
+            fun rejectFerry() {
+                noFerryFreeRoute = true
+                route = null
+                routeError = "No ferry-free route to this stop was returned."
+            }
+            fun acceptRoute(fresh: DriverRoute) {
+                if (requireFerryFree && fresh.usesFerry()) {
+                    rejectFerry()
+                } else if (requireFerryFree && fresh.missesDongoKundu(point, GeoPoint(stop.latitude, stop.longitude))) {
+                    noFerryFreeRoute = true
+                    route = null
+                    routeError = "Mireli could not verify a route through Dongo Kundu."
+                } else {
+                    route = fresh
+                    routeError = null
+                    offRouteSamples = 0
+                }
+            }
             if (directStop != null || stop.id.startsWith("pickup-")) {
                 // Pickups have no stage id for the trip routing service, so route point to
                 // point. Ferry policy matches the full-screen navigator: ask ferry-free
@@ -305,18 +327,15 @@ internal fun openMaps(context:Context,url:String):Boolean {
                 val revision = routeRequestRevision
                 pointRouteJob = routeScope.launch {
                     try {
-                        val fresh = destinationRoute(point, GeoPoint(stop.latitude, stop.longitude), !pickupFerryAllowed)
+                        val fresh = destinationRoute(point, GeoPoint(stop.latitude, stop.longitude), requireFerryFree)
                         if (revision != routeRequestRevision) return@launch
-                        route = fresh; routeError = null; offRouteSamples = 0
-                        pickupUsedFerry = pickupFerryAllowed && fresh.includesFerry == true
-                        pickupFerryFailed = false
+                        acceptRoute(fresh)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (error: Exception) {
-                        val noFerryFree = (error as? DriverServiceException)?.code == "NO_FERRY_FREE_ROUTE"
-                        pickupFerryFailed = noFerryFree
-                        routeError = if (noFerryFree) "No ferry-free route to this ${pickupLabel.lowercase()}."
-                            else error.message?.take(220) ?: "Route guidance is unavailable. Use your map app or contact dispatch."
+                        if (revision != routeRequestRevision) return@launch
+                        if ((error as? DriverServiceException)?.code == "NO_FERRY_FREE_ROUTE") rejectFerry()
+                        else routeError = error.message?.take(220) ?: "Route guidance is unavailable. Use your map app or contact dispatch."
                     } finally {
                         if (revision == routeRequestRevision) routeLoading = false
                     }
@@ -327,13 +346,16 @@ internal fun openMaps(context:Context,url:String):Boolean {
             if(request==null)return@LaunchedEffect
             val revision = routeRequestRevision
             routeLoading=true;routeError=null;lastRouteRequest=now
-            request(tripId,stop.id,point,compact){result->
+            request(tripId,stop.id,point,requireFerryFree){result->
                 if (revision != routeRequestRevision) return@request
                 if(routingAvailable&&navigating&&selectedStopId==stop.id) {
                     result.onSuccess {json->
-                        runCatching{DriverRoute.fromJson(json)}.onSuccess {fresh->route=fresh;routeError=null;offRouteSamples=0}
+                        runCatching{DriverRoute.fromJson(json)}.onSuccess(::acceptRoute)
                             .onFailure {routeError="The route service returned unusable directions."}
-                    }.onFailure {error->routeError=error.message?.take(220)?:"Route guidance is unavailable. Use your map app or contact dispatch."}
+                    }.onFailure { error ->
+                        if ((error as? DriverServiceException)?.code == "NO_FERRY_FREE_ROUTE") rejectFerry()
+                        else routeError = error.message?.take(220) ?: "Route guidance is unavailable. Use your map app or contact dispatch."
+                    }
                 }
                 routeLoading=false
             }
@@ -405,7 +427,7 @@ internal fun openMaps(context:Context,url:String):Boolean {
             if (enabled && routeLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (enabled && navigating) {
                 (routeError ?: locationError)?.let { DepartureNote(it) }
-                if (routeError != null) TextButton(onClick = { lastRouteRequest = 0L; routeRequestRevision++ }) {
+                if (routeError != null) TextButton(onClick = { noFerryFreeRoute = false; lastRouteRequest = 0L; routeRequestRevision++ }) {
                     Text("Retry route", color = MaterialTheme.colorScheme.secondary)
                 }
             }
@@ -423,7 +445,7 @@ internal fun openMaps(context:Context,url:String):Boolean {
         } else {
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(10.dp)) {
                 OutlinedButton(onClick={navigating=false;routeLoading=false;route=null;locationFix=null;lastRouteRequest=0L;routeRequestRevision++},modifier=Modifier.weight(1f)){Text("End navigation")}
-                OutlinedButton(onClick={route=null;routeError=null;offRouteSamples=0;lastRouteRequest=0L;routeRequestRevision++},enabled=!routeLoading,modifier=Modifier.weight(1f)){
+                OutlinedButton(onClick={route=null;routeError=null;noFerryFreeRoute=false;offRouteSamples=0;lastRouteRequest=0L;routeRequestRevision++},enabled=!routeLoading,modifier=Modifier.weight(1f)){
                     Text(if(route==null)"Try route again" else "Recalculate")
                 }
             }
@@ -444,7 +466,7 @@ internal fun openMaps(context:Context,url:String):Boolean {
             routeError?.let{Text(it,color=MaterialTheme.colorScheme.error,style=MaterialTheme.typography.bodySmall)}
         }
         }
-        if (enabled && (!compact || phase != "assigned" && (!routingAvailable || routeError != null))) TextButton(onClick={DriverNavigation.directions(target, avoidFerries = compact)?.let{failed=!navigate(it)}},
+        if (enabled && (!compact || phase != "assigned" && (!routingAvailable || routeError != null))) TextButton(onClick={DriverNavigation.directions(target, avoidFerries = avoidFerries && !ferryAllowed, origin = currentLocation)?.let{failed=!navigate(it)}},
             modifier=if (compact) Modifier.heightIn(min = MireliDesign.TouchTarget) else Modifier.fillMaxWidth()) {
             Text("Open ${if(phase=="in_progress")"destination" else "pickup"} in Google Maps",
                 color = MaterialTheme.colorScheme.secondary)
@@ -458,7 +480,9 @@ internal fun openMaps(context:Context,url:String):Boolean {
     val validStops = ordered.filter { it.valid }
     if (enabled && (validStops.size > 1 || (target == null && validStops.isNotEmpty()))) {
         Text("Route stops", style = MaterialTheme.typography.labelLarge)
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        val stopList = rememberLazyListState()
+        LazyRow(state = stopList, flingBehavior = rememberSnapFlingBehavior(stopList),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(validStops, key = { it.id }) { stop ->
                 FilterChip(selected = stop.id == target?.id, onClick = { selectedStopId = stop.id }, label = { Text(stop.name) })
             }
@@ -475,9 +499,19 @@ internal fun openMaps(context:Context,url:String):Boolean {
         pickups.filter { it.bookingId in pickupFailed }.forEach { pickup ->
             DepartureNote("Couldn't pin ${pickup.name}'s address (${pickup.address}). See the manifest to call them or open the address in a maps app.")
         }
-        if (pickupUsedFerry) DepartureNote("This route uses the ferry — no ferry-free route was found.")
-        if (pickupFerryFailed && (directStop != null || target?.id?.startsWith("pickup-") == true)) TextButton(onClick = {
-            pickupFerryAllowed = true; pickupFerryFailed = false; routeError = null
+    }
+    if (enabled && target != null) {
+        if (route?.usesFerry() == true) {
+            DepartureNote("This route includes a ferry crossing.")
+            if (!avoidFerries) TextButton(onClick = {
+                ferryAvoidanceRequested = true
+                route = null
+                lastRouteRequest = 0L
+                routeRequestRevision++
+            }) { Text("Avoid ferries") }
+        }
+        if (noFerryFreeRoute) TextButton(onClick = {
+            ferryAllowed = true; noFerryFreeRoute = false; routeError = null
             lastRouteRequest = 0L; routeRequestRevision++
         }, modifier = Modifier.heightIn(min = MireliDesign.TouchTarget)) {
             Text("Use the ferry route", color = MaterialTheme.colorScheme.secondary)
@@ -508,7 +542,7 @@ private fun TripMetrics(eta: String?, distance: Int?, seats: Int?) {
             values.forEach { (label, value) ->
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(MireliDesign.Space.xxs)) {
                     Text(label, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
-                    Text(value, style = MaterialTheme.typography.drivingMetric)
+                    RollingMetric(value, MaterialTheme.typography.drivingMetric)
                 }
             }
         }

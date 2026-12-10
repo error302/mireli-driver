@@ -42,6 +42,7 @@ object TripTracking {
             .putExtra(TripBroadcastService.EXTRA_STOP_NAME, stopName)
         // Only ever started while the app is visible, from an explicit tap or an active trip.
         runCatching { ContextCompat.startForegroundService(context, intent) }
+            .onFailure { stop(context) }
     }
 
     fun stop(context: Context) {

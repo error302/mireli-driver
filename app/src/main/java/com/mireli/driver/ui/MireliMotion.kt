@@ -1,5 +1,11 @@
 package com.mireli.driver.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
@@ -7,6 +13,7 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -14,6 +21,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 
@@ -73,11 +84,28 @@ internal fun Modifier.staggerIn(index: Int): Modifier {
     val rise = remember(density) { with(density) { 10.dp.toPx() } }
     val progress = remember { Animatable(0f) }
     LaunchedEffect(index) {
-        if (index > 0) delay(index * MireliMotion.Stagger.toLong())
+        if (index > 0) delay(index.coerceAtMost(4) * MireliMotion.Stagger.toLong())
         progress.animateTo(1f, tween(MireliMotion.Base, easing = MireliMotion.Enter))
     }
     return graphicsLayer {
         alpha = progress.value
         translationY = (1f - progress.value) * rise
+    }
+}
+
+// Render only confirmed values. Accessibility announces the current value even during a roll.
+@Composable
+internal fun RollingMetric(value: String, style: TextStyle) {
+    AnimatedContent(
+        targetState = value,
+        modifier = Modifier.clearAndSetSemantics { text = AnnotatedString(value) },
+        transitionSpec = {
+            val fast = MireliMotion.Fast
+            (slideInVertically(tween(fast, easing = MireliMotion.Enter)) { it / 3 } + fadeIn(tween(fast)))
+                .togetherWith(slideOutVertically(tween(MireliMotion.exit(fast))) { -it / 3 } + fadeOut(tween(MireliMotion.exit(fast))))
+        },
+        label = "metric"
+    ) { current ->
+        Text(current, style = style)
     }
 }

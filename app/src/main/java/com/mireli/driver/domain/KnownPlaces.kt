@@ -30,7 +30,7 @@ object KnownPlaces {
 
     private val places = listOf(
         // Mombasa and the coast — the pilot operating area.
-        place("known-mombasa-terminus", "SGR Mombasa Terminus", "Miritini, Mombasa", -4.0214, 39.5802,
+        place("known-mombasa-terminus", "SGR Mombasa Terminus", "Miritini, Mombasa", -4.02178, 39.57947,
             "sgr", "terminus", "train station", "station", "miritini", "mombasa terminus"),
         place("known-moi-airport", "Moi International Airport", "Mombasa", -4.0348, 39.5942,
             "airport", "moi airport", "mba"),
@@ -122,6 +122,8 @@ object KnownPlaces {
         val q = normalize(query)
         if (q.length < 2) return emptyList()
         val tokens = q.split(' ')
+        val namedTerminus = terminusId(tokens)
+        if (namedTerminus != null) return places.filter { it.id == namedTerminus }.map(::destination)
         val matches = places.filter { candidate ->
             val haystack = normalize(candidate.name + ' ' + candidate.detail + ' ' + candidate.aliases.joinToString(" "))
             haystack.contains(q) || (tokens.size > 1 && tokens.all { token -> haystack.contains(token) })
@@ -131,7 +133,36 @@ object KnownPlaces {
         } else {
             matches
         }
-        return ordered.take(MAX_RESULTS).map { DriverDestination(it.id, it.name, it.detail, it.point) }
+        val candidates = if (q in setOf("sgr", "terminus", "sgr terminus", "train station")) {
+            if (near?.valid == true) ordered.filter { distanceMeters(near, it.point) <= 150_000.0 }.ifEmpty { ordered.take(1) }
+            else ordered.take(1)
+        } else ordered
+        return candidates.take(MAX_RESULTS).map(::destination)
+    }
+
+    private fun terminusId(words: List<String>): String? {
+        if (words.none { it == "sgr" || it == "terminus" || it == "station" }) return null
+        val mombasa = words.any { it == "mombasa" || it == "miritini" }
+        val nairobi = words.any { it == "nairobi" || it == "syokimau" }
+        return when {
+            mombasa && !nairobi -> "known-mombasa-terminus"
+            nairobi && !mombasa -> "known-nairobi-terminus"
+            else -> null
+        }
+    }
+
+    fun isStationSearch(query: String): Boolean {
+        val normalized = normalize(query)
+        return terminusId(normalized.split(' ')) != null || normalized in setOf("sgr", "terminus", "sgr terminus", "train station")
+    }
+
+    private fun destination(place: KnownPlace) = DriverDestination(place.id, place.name, place.detail, place.point)
+
+    fun suggestions(near: GeoPoint?): List<DriverDestination> {
+        val hubs = places.filter { it.id in setOf("known-mombasa-terminus", "known-moi-airport", "known-mombasa-cbd",
+            "known-likoni-ferry", "known-diani", "known-nairobi-terminus", "known-jkia", "known-nairobi-cbd") }
+        val ordered = if (near?.valid == true) hubs.sortedBy { distanceMeters(near, it.point) } else hubs
+        return ordered.take(3).map { DriverDestination(it.id, it.name, it.detail, it.point) }
     }
 
     private const val MAX_RESULTS = 6

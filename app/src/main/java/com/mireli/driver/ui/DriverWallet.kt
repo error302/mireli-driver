@@ -226,8 +226,11 @@ private fun WalletHero(
                             modifier = Modifier.size(20.dp))
                     }
                 }
-                Text(moneyOrHidden(wallet.availableMinor, hidden),
-                    style = MaterialTheme.typography.earningsAmount)
+                if (hidden) {
+                    Text(moneyOrHidden(wallet.availableMinor, true), style = MaterialTheme.typography.earningsAmount)
+                } else {
+                    RollingMetric(money(wallet.availableMinor), MaterialTheme.typography.earningsAmount)
+                }
                 Text(when {
                     wallet.policy.payoutsPaused -> "Withdrawals temporarily paused"
                     !wallet.policy.walletEnabled -> "Settled after each completed trip"
@@ -500,6 +503,7 @@ internal fun WalletLineSheet(line: WalletLine, hidden: Boolean, onDismiss: () ->
             line.surchargeMinor?.takeIf { it > 0 }?.let { WalletValueRow("Home surcharge (yours)", moneyOrHidden(it, hidden)) }
             WalletValueRow(if (line.type == "trip_earning") "Your earnings" else "Amount",
                 moneyOrHidden(line.netMinor ?: line.amountMinor, hidden))
+            if (line.type == "trip_earning") TripCostCalculator(line.netMinor ?: line.amountMinor, hidden)
             HorizontalDivider(Modifier.padding(vertical = 6.dp))
             WalletValueRow("Date", stamp(line.occurredAt))
             line.tripId?.let { WalletValueRow("Trip reference", it) }

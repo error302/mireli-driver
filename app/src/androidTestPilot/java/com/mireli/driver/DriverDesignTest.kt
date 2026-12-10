@@ -29,6 +29,27 @@ class DriverDesignTest {
         File(directory, "$name.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
         bitmap.recycle()
     }
+    @Test fun vehiclePickerKeepsIllustratedOptionsSelectable() {
+        val vehicle = androidx.compose.runtime.mutableStateOf("")
+        rule.setContent {
+            MireliTheme {
+                Surface {
+                    Column(Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).padding(16.dp)) {
+                        VehicleTypePicker(vehicle.value, { vehicle.value = it }, enabled = true)
+                    }
+                }
+            }
+        }
+        rule.onNodeWithText("Car").performClick()
+        rule.runOnIdle { assertEquals("Car", vehicle.value) }
+        rule.onNodeWithText("Car").assertIsSelected()
+        capture("vehicle-picker")
+        rule.onNodeWithText("Bus or minibus").performScrollTo().performClick()
+        rule.runOnIdle { assertEquals("Bus or minibus", vehicle.value) }
+        rule.onNodeWithText("Other vehicle").performScrollTo().performClick()
+        rule.onNodeWithText("Describe your vehicle type").assertExists()
+    }
+
     // These inputs exist only in the test process; no drivers or trips are seeded.
     @Test fun freshOverviewRequiresApprovalAndRoutesToOnboarding() {
         var opened = -1

@@ -25,6 +25,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.mireli.driver.DriverPhoto
+import com.mireli.driver.domain.AirportCommitment
+import com.mireli.driver.domain.DriverServiceFilter
+import com.mireli.driver.domain.ItineraryEntry
 import com.mireli.driver.domain.NavigationStop
 import com.mireli.driver.TrainSchedule
 import com.mireli.driver.domain.SgrTimetable
@@ -251,16 +254,21 @@ private fun NextTransferCard(
     now: Instant,
     stop: NavigationStop?,
     onStartNavigation: (String, NavigationStop) -> Unit,
-    onOpenTrip: (String) -> Unit
+    onOpenTrip: (String) -> Unit,
+    pickupTime: Instant? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val tripId = trip.optString("id")
-    val departure = trip.departureInstant()
+    val departure = pickupTime ?: trip.departureInstant()
     val phase = trip.optString("phase")
     DriverOverviewSurface {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically) {
-            Text(if (phase == "in_progress") "Current trip" else "Next assignment", style = MaterialTheme.typography.titleMedium)
+            Text(when {
+                phase == "in_progress" -> "Current trip"
+                pickupTime != null -> "Next SGR pickup"
+                else -> "Next SGR assignment"
+            }, style = MaterialTheme.typography.titleMedium)
             if (departure != null) {
                 val day = if (departure.atZone(NairobiZone).toLocalDate() == now.atZone(NairobiZone).toLocalDate())
                     "Today" else DayFormat.format(departure)
@@ -271,6 +279,7 @@ private fun NextTransferCard(
             if (departure != null) {
                 Text(ClockFormat.format(departure), style = MaterialTheme.typography.transferClock, color = colors.onSurface)
                 Text("EAT", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                if (pickupTime == null) Text("Scheduled departure", style = MaterialTheme.typography.bodySmall)
             } else {
                 Text("Departure time pending", style = MaterialTheme.typography.titleMedium)
             }
@@ -476,7 +485,11 @@ internal fun DriverHomeDashboard(
     renewalNote: String? = null,
     schedule: TrainSchedule = TrainSchedule(),
     onRefreshTimetable: () -> Unit = {},
-    photo: DriverPhoto? = null
+    photo: DriverPhoto? = null,
+    airportCommitment: AirportCommitment? = null,
+    airportTransfersSyncedAt: Instant? = null,
+    onManageAirport: () -> Unit = onOpenAccount,
+    nextPickup: ItineraryEntry? = null,
 ) {
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(MireliDesign.Space.md)) {
         val now = rememberNow(15_000L)
@@ -505,12 +518,30 @@ internal fun DriverHomeDashboard(
         val nextTrip = remember(currentTrips) {
             currentTrips.filter { it.isActiveTransfer() }.minWithOrNull(transferOrder())
         }
+        val airportFirst = nextPickup?.service == DriverServiceFilter.Airport || airportCommitment?.driving == true
+        val upcomingAirport = nextPickup?.takeIf {
+            it.service == DriverServiceFilter.Airport && it.trip !== airportCommitment?.ride
+        }
+        val sgrPickup = nextPickup?.takeIf { it.service == DriverServiceFilter.Sgr }
+        if (airportFirst && airportCommitment != null) {
+            AirportCommitmentCard(airportCommitment, airportTransfersSyncedAt, onManage = onManageAirport)
+        }
+        upcomingAirport?.let {
+            AirportCommitmentCard(AirportCommitment(it.trip, requireNotNull(it.confirmedPickupAt)),
+                airportTransfersSyncedAt, onManage = onManageAirport)
+        }
+        if (sgrPickup != null && sgrPickup.trip !== nextTrip) {
+            NextTransferCard(sgrPickup.trip, now, sgrPickup.trip.primaryNavigationStop(), onStartNavigation,
+                onOpenTrip, sgrPickup.confirmedPickupAt)
+        }
         if (nextTrip != null) {
-            NextTransferCard(nextTrip, now, nextTrip.primaryNavigationStop(), onStartNavigation, onOpenTrip)
-        } else if (tripsCurrent) {
-            Text("No assignments", style = MaterialTheme.typography.titleMedium,
+            NextTransferCard(nextTrip, now, nextTrip.primaryNavigationStop(), onStartNavigation, onOpenTrip,
+                sgrPickup?.confirmedPickupAt?.takeIf { sgrPickup.trip === nextTrip })
+        } else if (tripsCurrent && airportCommitment == null) {
+            Text("No SGR assignments", style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
+        if (!airportFirst) airportCommitment?.let { AirportCommitmentCard(it, airportTransfersSyncedAt, onManage = onManageAirport) }
         SgrTodayPanel(now, schedule, onRefreshTimetable)
         if (nextTrip != null) {
             val localDate = now.atZone(NairobiZone).toLocalDate()

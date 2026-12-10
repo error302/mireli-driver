@@ -17,6 +17,8 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -30,6 +32,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.location.LocationManagerCompat
@@ -43,6 +46,7 @@ import com.mireli.driver.domain.GeoPoint
 import com.mireli.driver.domain.NavPhase
 import com.mireli.driver.domain.NavigationStop
 import com.mireli.driver.domain.DriverDestination
+import com.mireli.driver.domain.KnownPlaces
 import com.mireli.driver.domain.SimulatedDrive
 import com.mireli.driver.domain.distanceMeters
 import com.mireli.driver.domain.nearestRoutePointIndex
@@ -77,6 +81,7 @@ private const val OFF_ROUTE_METRES = 60.0
 /** Beyond this the car cannot honestly be drawn on a particular lane. */
 internal const val GUIDANCE_ACCURACY_METRES = 35f
 internal const val ROUTE_ORIGIN_ACCURACY_METRES = 100f
+
 
 internal fun locationPermissionGranted(context: Context): Boolean =
     context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
@@ -209,6 +214,7 @@ internal fun DriverNavigationScreen(
     var routeState by remember { mutableStateOf<DriverRoute?>(null) }
     var routeError by remember { mutableStateOf<String?>(null) }
     var ferryFreeRouteUnavailable by remember { mutableStateOf(false) }
+    var ferryRejectedAt by remember { mutableStateOf<GeoPoint?>(null) }
     var usedFerryFallback by remember { mutableStateOf(false) }
     // Set only by the driver's explicit "Use the ferry route" tap after a ferry-free
     // attempt failed. Never set programmatically: a preference the app overrides
@@ -217,7 +223,7 @@ internal fun DriverNavigationScreen(
     var loading by remember { mutableStateOf(false) }
     var lastRequest by remember { mutableLongStateOf(0L) }
     var routeAttempt by remember { mutableIntStateOf(0) }
-    var avoidFerries by rememberSaveable { mutableStateOf(true) }
+    var showDistantDestination by remember { mutableStateOf(false) }
     var permissionAsked by rememberSaveable { mutableStateOf(false) }
     var manualFallback by remember { mutableStateOf(false) }
     var expanded by rememberSaveable { mutableStateOf(false) }
@@ -229,10 +235,14 @@ internal fun DriverNavigationScreen(
     var searchResults by remember { mutableStateOf<List<DriverDestination>?>(null) }
     var searching by remember { mutableStateOf(false) }
     var searchError by remember { mutableStateOf<String?>(null) }
+    var routeRequested by remember(initialDestination?.id) { mutableStateOf(initialDestination != null) }
     var previewStop by remember(initialDestination?.id) { mutableStateOf<NavigationStop?>(initialDestination) }
     var guidanceStarted by rememberSaveable(previewStop?.id) { mutableStateOf(false) }
     val destination = stop ?: previewStop
+    var ferryPreference by rememberSaveable(destination?.id, destination?.latitude, destination?.longitude) { mutableStateOf<Boolean?>(null) }
+    var showNavigationSettings by rememberSaveable(destination?.id, destination?.latitude, destination?.longitude) { mutableStateOf(false) }
     var searchJob by remember { mutableStateOf<Job?>(null) }
+    var searchRevision by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
     val granted = locationPermissionGranted(context)
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
@@ -254,6 +264,14 @@ internal fun DriverNavigationScreen(
     val accuracy = position.accuracy
     val usableGuidanceFix = position.live && accuracy != null && accuracy <= GUIDANCE_ACCURACY_METRES
     val usableRouteOrigin = position.live && accuracy != null && accuracy <= ROUTE_ORIGIN_ACCURACY_METRES
+    val knownFerryAlternative = DriverNavigation.hasKnownFerryAlternative(
+        current?.takeIf { usableRouteOrigin }, destination
+    )
+    val avoidFerries = ferryPreference ?: knownFerryAlternative
+    val requireFerryFree = avoidFerries && !ferryRouteAllowed
+    val showFerryOptions = destination != null && (
+        knownFerryAlternative || ferryPreference != null || ferryFreeRouteUnavailable || route?.usesFerry() == true
+    )
     val lateralError = route?.let { active -> current?.let { offRouteMetres(active, it) } }
     val confidentlyOffRoute = usableGuidanceFix && (lateralError ?: 0.0) > OFF_ROUTE_METRES + (accuracy ?: 0f)
     LaunchedEffect(route, position.fix, confidentlyOffRoute) {
@@ -268,43 +286,74 @@ internal fun DriverNavigationScreen(
         weakGuidanceSamples = if (route != null && !usableGuidanceFix) weakGuidanceSamples + 1 else 0
     }
 
-    LaunchedEffect(tripId, destination, current, usableRouteOrigin, offRoute, routeAttempt, simulated) {
+    LaunchedEffect(tripId, destination, current, usableRouteOrigin, offRoute, routeAttempt, routeRequested, simulated) {
         val point = current ?: return@LaunchedEffect
         val target = destination ?: return@LaunchedEffect
-        if (simulated != null || loading || !usableRouteOrigin || ferryFreeRouteUnavailable) return@LaunchedEffect
+        if (simulated != null || loading || !usableRouteOrigin) return@LaunchedEffect
+        if (ferryFreeRouteUnavailable &&
+            ferryRejectedAt?.let { distanceMeters(it, point) < 250 } != false) return@LaunchedEffect
         val now = SystemClock.elapsedRealtime()
         if (lastRequest > 0 && now - lastRequest < 25_000L) return@LaunchedEffect
         if (routeState != null && !offRoute && lastRequest != 0L) return@LaunchedEffect
         val request = onRequestRoute
         val attempt = routeAttempt
+        ferryFreeRouteUnavailable = false
+        ferryRejectedAt = null
+        fun acceptRoute(fresh: DriverRoute) {
+            if (requireFerryFree && fresh.usesFerry()) {
+                routeState = null
+                ferryFreeRouteUnavailable = true
+                ferryRejectedAt = point
+                routeError = "No ferry-free route was returned."
+                return
+            }
+            if (requireFerryFree && fresh.missesDongoKundu(point, GeoPoint(target.latitude, target.longitude))) {
+                routeState = null
+                ferryFreeRouteUnavailable = true
+                ferryRejectedAt = point
+                routeError = "Mireli could not verify a route through Dongo Kundu."
+                return
+            }
+            routeState = fresh
+            offRouteSamples = 0
+            usedFerryFallback = ferryRouteAllowed && fresh.usesFerry()
+        }
         if (stop != null && request != null) {
             loading = true
             routeError = null
             lastRequest = now
-            request(tripId.orEmpty(), target.id, point, avoidFerries && !ferryRouteAllowed) { result ->
+            request(tripId.orEmpty(), target.id, point, requireFerryFree) { result ->
                 if (routeAttempt != attempt) return@request
                 result.mapCatching(DriverRoute::fromJson)
-                    .onSuccess { routeState = it; offRouteSamples = 0; if (ferryRouteAllowed && avoidFerries) usedFerryFallback = true }
+                    .onSuccess(::acceptRoute)
                     .onFailure { error ->
                         ferryFreeRouteUnavailable = (error as? DriverServiceException)?.code == "NO_FERRY_FREE_ROUTE"
+                        if (ferryFreeRouteUnavailable) {
+                            ferryRejectedAt = point
+                            routeState = null
+                        }
                         routeError = error.message?.take(160) ?: "Directions are unavailable."
                     }
                 loading = false
             }
-        } else if (stop == null && onDestinationRoute != null) {
+        } else if (stop == null && routeRequested && onDestinationRoute != null) {
             loading = true
             routeError = null
             lastRequest = now
             scope.launch {
                 try {
-                    val result = onDestinationRoute(point, GeoPoint(target.latitude, target.longitude), avoidFerries && !ferryRouteAllowed)
-                    if (previewStop === target && routeAttempt == attempt) { routeState = result; offRouteSamples = 0; if (ferryRouteAllowed && avoidFerries) usedFerryFallback = true }
+                    val result = onDestinationRoute(point, GeoPoint(target.latitude, target.longitude), requireFerryFree)
+                    if (previewStop === target && routeAttempt == attempt) acceptRoute(result)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
                     if (previewStop === target && routeAttempt == attempt) {
                         val noFerryFree = (error as? DriverServiceException)?.code == "NO_FERRY_FREE_ROUTE"
                         ferryFreeRouteUnavailable = noFerryFree
+                        if (noFerryFree) {
+                            ferryRejectedAt = point
+                            routeState = null
+                        }
                         routeError = error.message?.take(160) ?: "Directions are unavailable."
                         // No silent ferry fallback: with "Avoid ferries" on, the sheet
                         // offers "Use the ferry route" and only that explicit tap sets
@@ -326,39 +375,43 @@ internal fun DriverNavigationScreen(
     val remainingDistance = route?.let { r -> nearest?.let { remainingDistanceMeters(r, it) } }
     val mapTarget = stop ?: previewStop
 
-    fun searchDestination(query: String, live: Boolean = false) {
-        if (!live) focus.clearFocus()
+    val searchOrigin = current?.takeIf { position.live }
+    val localResults = remember(searchQuery, searchOrigin) { KnownPlaces.search(searchQuery, searchOrigin) }
+
+    fun searchDestination(query: String) {
+        focus.clearFocus()
         val search = onSearch
         if (search == null) {
-            if (!live && DriverNavigation.addressSearch(query)?.let { openMaps(context, it) } != true) {
+            if (DriverNavigation.addressSearch(query)?.let { openMaps(context, it) } != true) {
                 searchError = "Google Maps could not open."
             }
             return
         }
         searchJob?.cancel()
+        val revision = ++searchRevision
         searchJob = scope.launch {
-            // Debounce live searches so each keystroke does not fire a request; a newer
-            // keystroke cancels this job during the delay.
-            if (live) delay(400)
             searching = true
             searchError = null
             searchResults = null
             try {
-                val results = search(query, current?.takeIf { position.live })
+                val results = search(query, searchOrigin)
                 searchResults = results.takeIf { it.isNotEmpty() }
-                if (results.isEmpty() && !live) searchError = "No match for that search. Touch and hold the map to drop a pin, or search in Google Maps."
+                if (results.isEmpty()) searchError = "No match. Hold the map to drop a pin, or search in Google Maps."
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                if (!live) searchError = "Mireli search is unavailable. Try again or search in Google Maps."
+                searchError = "Online search is unavailable. Try again or search in Google Maps."
             } finally {
-                searching = false
+                if (searchRevision == revision) searching = false
             }
         }
     }
     fun clearPreview() {
+        searchRevision++
         searchJob?.cancel()
+        searching = false
         previewStop = null
+        routeRequested = false
         routeAttempt++
         routeState = null
         routeError = null
@@ -370,8 +423,10 @@ internal fun DriverNavigationScreen(
         loading = false
         lastRequest = 0
         manualFallback = false
+        showDistantDestination = false
     }
     fun previewTo(place: DriverDestination) {
+        focus.clearFocus()
         clearPreview()
         previewStop = NavigationStop("destination-${place.id}", place.name, place.point.latitude, place.point.longitude)
         searchQuery = place.name
@@ -390,6 +445,17 @@ internal fun DriverNavigationScreen(
         loading = loading, routeError = guidanceError, hasRoute = route != null
     )
     val weakGuidance = !usableGuidanceFix && route != null && weakGuidanceSamples >= 3
+    val distant = previewStop?.let { selected -> searchOrigin?.let { origin ->
+        distanceMeters(origin, GeoPoint(selected.latitude, selected.longitude))
+    } }?.takeIf { it >= 150_000 }
+
+    val roadCrossing = requireFerryFree && knownFerryAlternative
+
+    fun handoff() {
+        val target = mapTarget ?: return
+        manualFallback = DriverNavigation.directions(target, requireFerryFree, searchOrigin?.takeIf { usableRouteOrigin })
+            ?.let { !openMaps(context, it) } ?: true
+    }
 
     val colors = MaterialTheme.colorScheme
     var sheetHeight by remember { mutableIntStateOf(0) }
@@ -410,6 +476,8 @@ internal fun DriverNavigationScreen(
             } else null
         )
 
+        Box(Modifier.fillMaxWidth().windowInsetsTopHeight(WindowInsets.statusBars).background(colors.surfaceContainer))
+
         Column(
             Modifier.fillMaxWidth().statusBarsPadding().padding(MireliDesign.Space.xs),
             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -420,12 +488,15 @@ internal fun DriverNavigationScreen(
                         Icon(MireliIcons.Cancel, "End navigation", tint = MaterialTheme.colorScheme.onSurface)
                     }
                 }
-                Surface(shape = RoundedCornerShape(MireliDesign.Radius.chip), color = colors.surfaceContainer) {
+                Surface(Modifier.weight(1f), shape = RoundedCornerShape(MireliDesign.Radius.chip), color = colors.surfaceContainer) {
                     Text(
-                        stop?.name ?: previewStop?.name ?: "Live map",
+                        if (guidanceStarted || stop != null) "Navigation" else "Find a destination",
                         Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                         style = MaterialTheme.typography.labelLarge, maxLines = 1
                     )
+                }
+                if (simulated == null && showFerryOptions) Surface(shape = MaterialTheme.shapes.medium, color = colors.surfaceContainer) {
+                    TextButton(onClick = { showNavigationSettings = true }) { Text("Route options") }
                 }
                 if (simulated != null) {
                     Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.tertiaryContainer) {
@@ -443,13 +514,11 @@ internal fun DriverNavigationScreen(
                             androidx.compose.material3.TextField(
                                 value = searchQuery,
                                 onValueChange = { value ->
-                                    searchQuery = value.take(120); searchJob?.cancel(); searchResults = null; searchError = null; routeError = null; ferryFreeRouteUnavailable = false; usedFerryFallback = false
-                                    // Search as you type, so a destination is findable without
-                                    // hunting for the keyboard's search button first.
-                                    if (onSearch != null && searchQuery.trim().length >= 3) searchDestination(searchQuery, live = true)
+                                    clearPreview()
+                                    searchQuery = value.take(120)
                                 },
-                                modifier = Modifier.weight(1f),
-                                placeholder = { Text(if (onSearch == null) "Search in Google Maps" else "Search destination", style = MaterialTheme.typography.bodyMedium) },
+                                modifier = Modifier.weight(1f).testTag("driver_destination_search"),
+                                placeholder = { Text("Search destinations", style = MaterialTheme.typography.bodyMedium) },
                                 singleLine = true,
                                 colors = androidx.compose.material3.TextFieldDefaults.colors(
                                     focusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
@@ -466,7 +535,7 @@ internal fun DriverNavigationScreen(
                             )
                             if (searchQuery.trim().length >= 3) {
                                 IconButton(onClick = { searchDestination(searchQuery) }, enabled = !searching) {
-                                    Icon(MireliIcons.Search, "Search destination")
+                                    Icon(MireliIcons.Search, if (onSearch != null) "Search online" else "Search in Google Maps")
                                 }
                             }
                             if (previewStop != null || searchQuery.isNotEmpty()) {
@@ -480,12 +549,6 @@ internal fun DriverNavigationScreen(
 
                     }
                 }
-                if (previewStop == null && !searching && (searchQuery.isBlank() || searchError != null)) {
-                    Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.surface) {
-                        Text("Touch and hold the map to drop a pin", Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
                 if (searching) LinearProgressIndicator(Modifier.fillMaxWidth())
                 searchError?.let { error ->
                     Surface(shape = RoundedCornerShape(MireliDesign.Radius.card), color = MaterialTheme.colorScheme.surface) {
@@ -497,10 +560,21 @@ internal fun DriverNavigationScreen(
                         }
                     }
                 }
-                searchResults?.let { results ->
+                if (previewStop == null && searchQuery.isBlank()) {
+                    val suggestions = remember(searchOrigin) { KnownPlaces.suggestions(searchOrigin) }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        suggestions.forEach { place ->
+                            SuggestionChip(onClick = { previewTo(place) }, label = { Text(place.name, maxLines = 1) },
+                                colors = SuggestionChipDefaults.suggestionChipColors(
+                                    containerColor = colors.surfaceContainer, labelColor = colors.onSurface))
+                        }
+                    }
+                }
+                val visibleResults = if (previewStop == null) searchResults ?: localResults else emptyList()
+                if (visibleResults.isNotEmpty()) {
                     Surface(shape = RoundedCornerShape(MireliDesign.Radius.card), color = colors.surfaceContainer) {
-                        Column {
-                            results.forEachIndexed { index, place ->
+                        Column(Modifier.heightIn(max = 230.dp).verticalScroll(rememberScrollState())) {
+                            visibleResults.forEachIndexed { index, place ->
                                 if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                                 Row(
                                     Modifier.fillMaxWidth().heightIn(min = MireliDesign.TouchTarget).clickable { previewTo(place) }
@@ -520,13 +594,14 @@ internal fun DriverNavigationScreen(
                         }
                     }
                 }
-                if (onSearch != null && (searchResults != null || previewStop != null)) {
+                if (searchResults?.any { !it.id.startsWith("known-") } == true ||
+                    previewStop?.id?.let { it.startsWith("destination-") && !it.startsWith("destination-known-") } == true) {
                     TextButton(onClick = { runCatching { uriHandler.openUri("https://docs.aws.amazon.com/location/latest/developerguide/data-attribution.html") } }) {
                         Text("Map data © AWS, HERE", style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
-            if (destination != null && !atStop) {
+            if (destination != null && !atStop && (stop != null || routeRequested || simulated != null)) {
                 Surface(
                     shape = RoundedCornerShape(MireliDesign.Radius.card),
                     color = if (offRoute) colors.errorContainer else colors.surfaceContainer,
@@ -549,6 +624,7 @@ internal fun DriverNavigationScreen(
                                     phase == NavPhase.OFF_ROUTE -> "Rerouting…"
                                     phase == NavPhase.ROUTING -> "Calculating route…"
                                     phase == NavPhase.NO_FIX -> "Waiting for GPS"
+                                    phase == NavPhase.FAILED && ferryFreeRouteUnavailable -> "Road route unavailable in Mireli"
                                     phase == NavPhase.FAILED -> "Directions unavailable"
                                     else -> maneuver?.let { "${metres(maneuverDistance ?: it.distanceMeters)} · ${it.instruction}" }
                                         ?: "Head to ${destination.name}"
@@ -558,6 +634,7 @@ internal fun DriverNavigationScreen(
                             )
                             val detail = when {
                                 weakGuidance -> "Follow the highlighted route."
+                                ferryFreeRouteUnavailable -> "Retry from your current location or preview road directions below."
                                 guidanceError != null -> guidanceError
                                 !usableRouteOrigin -> "Destination pinned"
                                 else -> null
@@ -593,27 +670,15 @@ internal fun DriverNavigationScreen(
                 route != null && !guidanceStarted) {
                 { guidanceStarted = true }
             } else null,
-            includesFerry = route?.includesFerry == true,
-            avoidFerries = avoidFerries,
-            ferryFallback = usedFerryFallback,
-            hasRouteError = guidanceError != null,
-            onToggleFerryPreference = if (simulated == null && destination != null &&
-                (onRequestRoute != null || onDestinationRoute != null)) {
-                {
-                    avoidFerries = !avoidFerries
-                    routeState = null
-                    routeError = null
-                    ferryFreeRouteUnavailable = false
-                    usedFerryFallback = false
-                    ferryRouteAllowed = false
-                    offRouteSamples = 0
-                    lastRequest = 0
-                    routeAttempt++
-                }
+            onPreviewRoute = if (stop == null && previewStop != null && !routeRequested && onDestinationRoute != null) {
+                { routeRequested = true }
             } else null,
+            includesFerry = route?.usesFerry() == true,
+            avoidFerries = requireFerryFree,
+            ferryFallback = usedFerryFallback,
+            roadCrossing = roadCrossing,
             onOpenMaps = {
-                val target = mapTarget!!
-                manualFallback = !DriverNavigation.directions(target, avoidFerries).let { url -> url != null && openMaps(context, url) }
+                if (distant != null) showDistantDestination = true else handoff()
             },
             manualFallback = manualFallback,
             onRetry = if (routeError != null && usableRouteOrigin && !loading) {
@@ -633,6 +698,36 @@ internal fun DriverNavigationScreen(
                     routeAttempt++
                 }
             } else null
+        )
+
+        if (showFerryOptions && showNavigationSettings) AlertDialog(
+            onDismissRequest = { showNavigationSettings = false },
+            title = { Text("Route settings") },
+            text = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = avoidFerries, onCheckedChange = { checked ->
+                        ferryPreference = checked
+                        routeState = null
+                        routeError = null
+                        ferryFreeRouteUnavailable = false
+                        usedFerryFallback = false
+                        ferryRouteAllowed = false
+                        loading = false
+                        offRouteSamples = 0
+                        lastRequest = 0
+                        routeAttempt++
+                    })
+                    Text("Avoid ferries")
+                }
+            },
+            confirmButton = { TextButton(onClick = { showNavigationSettings = false }) { Text("Done") } },
+        )
+        if (showDistantDestination && distant != null && previewStop != null) AlertDialog(
+            onDismissRequest = { showDistantDestination = false },
+            title = { Text("Confirm destination") },
+            text = { Text("${previewStop?.name} is about ${(distant / 1000).toInt()} km away in a straight line.") },
+            confirmButton = { TextButton(onClick = { showDistantDestination = false; handoff() }) { Text("Open Google Maps") } },
+            dismissButton = { TextButton(onClick = { showDistantDestination = false }) { Text("Cancel") } },
         )
 
         if (!granted && permissionAsked && simulated == null) {
@@ -671,11 +766,11 @@ private fun NavigationSheet(
     onToggle: () -> Unit,
     canOpenMaps: Boolean,
     onStartGuidance: (() -> Unit)?,
+    onPreviewRoute: (() -> Unit)?,
     includesFerry: Boolean,
     avoidFerries: Boolean,
     ferryFallback: Boolean = false,
-    hasRouteError: Boolean = false,
-    onToggleFerryPreference: (() -> Unit)?,
+    roadCrossing: Boolean = false,
     onOpenMaps: () -> Unit,
     manualFallback: Boolean,
     onRetry: (() -> Unit)?,
@@ -699,37 +794,52 @@ private fun NavigationSheet(
                         if (expanded) "Hide GPS details" else "Show GPS details", tint = colors.secondary)
                 }
             }
+            AnimatedVisibility(loading && distance == null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(MireliDesign.Space.sm)) {
+                    repeat(3) {
+                        Surface(Modifier.weight(1f).height(18.dp), shape = MaterialTheme.shapes.extraSmall,
+                            color = colors.surfaceVariant) {}
+                    }
+                }
+            }
             if (distance != null && seconds != null) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(MireliDesign.Space.md)) {
-                    Text(metres(distance), style = MaterialTheme.typography.drivingMetric)
-                    Text(minutesLabel(seconds), style = MaterialTheme.typography.drivingMetric)
-                    Text("ETA ${clock(seconds)}", style = MaterialTheme.typography.drivingMetric)
+                    RollingMetric(metres(distance), MaterialTheme.typography.drivingMetric)
+                    RollingMetric(minutesLabel(seconds), MaterialTheme.typography.drivingMetric)
+                    RollingMetric("ETA ${clock(seconds)}", MaterialTheme.typography.drivingMetric)
                 }
             }
             // No status line here: the banner above (navigationPhase) is the single source
             // of status text on this screen. Repeating "Weak GPS"/"Waiting for GPS" in the
             // sheet as well was the wall-of-text drivers saw.
             if (includesFerry) DepartureNote(
-                if (ferryFallback) "No ferry-free route exists. Showing the ferry route instead."
+                if (ferryFallback) "Ferry route selected"
                 else "Includes a ferry crossing"
             )
             onStartGuidance?.let { start ->
                 DepartureButton(onClick = start, modifier = Modifier.fillMaxWidth()) { Text("Start navigation") }
             }
+            onPreviewRoute?.let { preview ->
+                DepartureButton(onClick = preview, modifier = Modifier.fillMaxWidth()) { Text("Preview route") }
+            }
+            if (roadCrossing && canOpenMaps && onStartGuidance == null) {
+                DepartureButton(onClick = onOpenMaps, modifier = Modifier.fillMaxWidth()) {
+                    Text("Preview Dongo Kundu in Google Maps")
+                }
+            } else if (stop == null) {
+                Text("Touch and hold the map to drop a pin", style = MaterialTheme.typography.bodySmall)
+            }
             if (canOpenMaps) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(MireliDesign.Space.xs)) {
-                    if (onToggleFerryPreference != null) {
-                        FilterChip(selected = avoidFerries, onClick = onToggleFerryPreference,
-                            enabled = !loading, modifier = Modifier.heightIn(min = MireliDesign.TouchTarget),
-                            label = { Text("Avoid ferries") })
-                    }
                     if (onUseFerryRoute != null) TextButton(onClick = onUseFerryRoute) {
                         Text("Use the ferry route", color = colors.secondary)
                     }
                     if (onRetry != null) TextButton(onClick = onRetry) {
                         Text("Retry route", color = colors.secondary)
                     }
-                    TextButton(onClick = onOpenMaps) { Text("Open in Google Maps", color = colors.secondary) }
+                    if (!roadCrossing || onStartGuidance != null) TextButton(onClick = onOpenMaps) {
+                        Text(if (avoidFerries) "Preview in Google Maps" else "Open in Google Maps", color = colors.secondary)
+                    }
                 }
             }
             if (manualFallback) Text("Google Maps could not open.", color = colors.error)

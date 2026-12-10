@@ -23,6 +23,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
+import java.time.Instant
 
 private const val DEFAULT_SUPPORT_EMAIL = "mirelisgr001@gmail.com"
 
@@ -31,7 +32,9 @@ data class DocumentUpload(val type: String, val uploading: Boolean = false, val 
 data class DriverServiceState(val loading:Boolean=true,val signedIn:Boolean=false,val challengeId:String?=null,
     val demoCode:String?=null,val challengeEmail:String?=null,val onboarding:JSONObject?=null,val earnings:JSONObject?=null,val support:JSONObject?=null,val supportSent:Int=0,val eligibility:JSONObject?=null,val trips:JSONObject?=null,val tripDataCurrent:Boolean=false,val pendingTripAction:Boolean=false,val emailSignInOpen:Boolean?=null,val registrationOpen:Boolean?=null,val navigationOpen:Boolean=false,val serviceMessage:String?=null,val supportEmail:String=DEFAULT_SUPPORT_EMAIL,val resendAt:Long=0,val error:String?=null,
     val airportTransfers: JSONObject? = null,
+    val airportTransfersSyncedAt: Instant? = null,
     val documentUpload: DocumentUpload? = null, val destinationSearchOpen: Boolean = false, val satelliteOpen: Boolean = false,
+    val destinationNavigationOpen: Boolean = false,
     val trackingOpen: Boolean = false, val supportPhone: String? = null, val supportDraft: SupportDraft = SupportDraft(),
     val supportError: String? = null,
     // Driver wallet. Every amount comes from the server ledger; the app never
@@ -127,11 +130,13 @@ class DriverServicesViewModel(application:Application):AndroidViewModel(applicat
     }
 
     init {viewModelScope.launch {
-        session=withContext(Dispatchers.IO){sessions.load()}
+        val restoredSession = withContext(Dispatchers.IO) { sessions.restore() }
+        session = restoredSession.session
         val cached = session?.let { activeSession ->
             withContext(Dispatchers.IO) {
                 sessions.savedTrip(activeSession)?.let { snapshot ->
-                    val id = snapshot.getString("driverId")
+                    val id = snapshot.optString("driverId").takeIf { it.isNotBlank() } ?: return@let null
+                    if (snapshot.optJSONObject("trip") == null) return@let null
                     val pending = runCatching { sessions.savedAction(id) != null }.getOrDefault(false)
                     snapshot to pending
                 }
@@ -145,6 +150,7 @@ class DriverServicesViewModel(application:Application):AndroidViewModel(applicat
             trips = cachedTrip?.let { JSONObject().put("trips", JSONArray().put(it.getJSONObject("trip"))).put("cached", true) },
             pendingTripAction = cached?.second == true,
             supportDraft = supportDraft,
+            error = restoredSession.message,
         )
         runWork {
             try {
@@ -189,7 +195,8 @@ class DriverServicesViewModel(application:Application):AndroidViewModel(applicat
             throw cancelled
         } catch (error: Exception) {
             mutable.value = mutable.value.copy(emailSignInOpen = null, registrationOpen = null,
-                navigationOpen = false, destinationSearchOpen = false, satelliteOpen = false, trackingOpen = false, serviceMessage = null)
+                navigationOpen = false, destinationSearchOpen = false, destinationNavigationOpen = false,
+                satelliteOpen = false, trackingOpen = false, serviceMessage = null)
             throw error
         }
         driverEntryIntent = status.optBoolean("driverEntryIntent")
@@ -199,6 +206,7 @@ class DriverServicesViewModel(application:Application):AndroidViewModel(applicat
             registrationOpen = status.opt("registrationOpen") == true,
             navigationOpen = status.opt("navigationOpen") == true,
             destinationSearchOpen = status.opt("destinationSearchOpen") == true,
+            destinationNavigationOpen = status.optBoolean("destinationNavigationOpen", status.optBoolean("destinationSearchOpen")),
             satelliteOpen = status.opt("satelliteOpen") == true,
             serviceMessage = status.optString("message").takeIf { it.isNotBlank() && it != "null" },
             supportEmail = contactEmail ?: DEFAULT_SUPPORT_EMAIL,
@@ -210,19 +218,23 @@ class DriverServicesViewModel(application:Application):AndroidViewModel(applicat
     fun refreshAirportTransfers() = work {
         val active = session ?: return@work
         val data = api.request("/airport-transfers", token = active.token)
-        if (session === active) mutable.value = mutable.value.copy(airportTransfers = data)
+        if (session === active) applyAirportTransfers(data)
     }
 
     fun setRideService(service: String) = work {
         val active = session ?: return@work
         val data = api.request("/ride-service", "PUT", active.token, json = JSONObject().put("rideService", service))
-        if (session === active) mutable.value = mutable.value.copy(airportTransfers = data)
+        if (session === active) applyAirportTransfers(data)
     }
 
     fun airportTransferCommand(id: String, action: String) = work {
         val active = session ?: return@work
         val data = api.request("/airport-transfers/$id/commands", "POST", active.token, json = JSONObject().put("action", action))
-        if (session === active) mutable.value = mutable.value.copy(airportTransfers = data)
+        if (session === active) applyAirportTransfers(data)
+    }
+
+    private fun applyAirportTransfers(data: JSONObject) {
+        mutable.value = mutable.value.copy(airportTransfers = data, airportTransfersSyncedAt = Instant.now())
     }
     suspend fun shareAirportPosition(id: String, leg: String, location: android.location.Location, etaSeconds: Int?) {
         val active = session ?: return
@@ -261,13 +273,15 @@ class DriverServicesViewModel(application:Application):AndroidViewModel(applicat
         loadAccount()
     }
     private suspend fun loadAccount() {
-        val token = session?.token ?: return
-        mutable.value = mutable.value.copy(tripDataCurrent = false)
+        val activeSession = session ?: return
+        val token = activeSession.token
+        mutable.value = mutable.value.copy(tripDataCurrent = false, airportTransfers = null, airportTransfersSyncedAt = null)
         val account = api.request("/me", token = token)
         val accountId = account.getJSONObject("driver").getString("id")
         val pending = withContext(Dispatchers.IO) { sessions.savedAction(accountId) != null }
         driverId = accountId
-        mutable.value = mutable.value.copy(eligibility = account.getJSONObject("eligibility"), pendingTripAction = pending)
+        val eligibility = account.getJSONObject("eligibility")
+        mutable.value = mutable.value.copy(eligibility = eligibility, pendingTripAction = pending)
 
         var failure: Exception? = null
         coroutineScope {
@@ -283,12 +297,17 @@ class DriverServicesViewModel(application:Application):AndroidViewModel(applicat
                     if (path == "/support" && !sessionRejected) {
                         mutable.value = mutable.value.copy(supportError = "Support cases could not be refreshed.")
                     }
-                    if (sessionRejected || (path != "/trips" && failure == null)) {
+                    if (sessionRejected || (path !in listOf("/trips", "/airport-transfers") && failure == null)) {
                         failure = error
                     }
                 }
             }
             loadSection("/trips") { response -> applyAssignments(response, accountId) }
+            if (eligibility.optBoolean("eligible")) {
+                loadSection("/airport-transfers") { response ->
+                    if (session === activeSession) applyAirportTransfers(response)
+                }
+            }
             loadSection("/onboarding") { mutable.value = mutable.value.copy(onboarding = it) }
             loadSection("/support") { mutable.value = mutable.value.copy(support = it, supportError = null) }
             loadSection("/earnings", ::applyEarnings)
@@ -676,6 +695,7 @@ class DriverServicesViewModel(application:Application):AndroidViewModel(applicat
         // "ferry", "airport") that the provider's title-only text search can never match,
         // and it keeps common destinations searchable when the provider is unreachable.
         val local = com.mireli.driver.domain.KnownPlaces.search(query, near)
+        if (local.isNotEmpty() && com.mireli.driver.domain.KnownPlaces.isStationSearch(query)) return local
         val remote = runCatching {
             val body = JSONObject().put("query", query)
             if (near != null) body.put("latitude", near.latitude).put("longitude", near.longitude)
@@ -694,7 +714,10 @@ class DriverServicesViewModel(application:Application):AndroidViewModel(applicat
                 val (close, far) = found.partition { com.mireli.driver.domain.distanceMeters(near, it.point) <= 150_000.0 }
                 close + far
             }
-        }.getOrElse { error -> if (local.isNotEmpty()) return local else throw error }
+        }.getOrElse { error ->
+            if (error is CancellationException || local.isEmpty()) throw error
+            return local
+        }
         // Drop provider results that duplicate a catalog place: same name (provider POI
         // points can sit >250 m from the catalog point, e.g. across an airport), or same spot.
         val deduped = remote.filter { provider ->
@@ -709,8 +732,19 @@ class DriverServicesViewModel(application:Application):AndroidViewModel(applicat
     suspend fun destinationRoute(origin: GeoPoint, target: GeoPoint, avoidFerries: Boolean): DriverRoute {
         val token = session?.token ?: error("Sign in again to request directions.")
         fun GeoPoint.json() = JSONObject().put("latitude", latitude).put("longitude", longitude)
-        return DriverRoute.fromJson(api.request("/navigation/destination", "POST", token,
-            JSONObject().put("origin", origin.json()).put("destination", target.json()).put("avoidFerries", avoidFerries)))
+        val request = JSONObject().put("origin", origin.json()).put("destination", target.json()).put("avoidFerries", avoidFerries)
+        val trace = BuildConfig.DEBUG && android.util.Log.isLoggable("MireliRoute", android.util.Log.DEBUG)
+        if (trace) android.util.Log.d("MireliRoute", "POST /navigation/destination $request")
+        try {
+            val response = api.request("/navigation/destination", "POST", token, request)
+            if (trace) android.util.Log.d("MireliRoute", "provider=${response.optString("provider")} " +
+                "distanceMeters=${response.optInt("distanceMeters")} durationSeconds=${response.optInt("durationSeconds")} " +
+                "includesFerry=${response.opt("includesFerry")}")
+            return DriverRoute.fromJson(response)
+        } catch (error: DriverServiceException) {
+            if (trace) android.util.Log.d("MireliRoute", "route failed status=${error.status} code=${error.code}")
+            throw error
+        }
     }
 
     internal fun satelliteSessionToken(): String? = session?.token

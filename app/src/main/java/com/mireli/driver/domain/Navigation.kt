@@ -40,9 +40,31 @@ object DriverNavigation {
         }
         return target?.takeIf { it.valid }
     }
-    fun directions(stop:NavigationStop, avoidFerries: Boolean = false):String?=stop.takeIf{it.valid}?.let{
-        val route = "https://www.google.com/maps/dir/?api=1&destination=${encode("${it.latitude},${it.longitude}")}&travelmode=driving&dir_action=navigate"
-        if (avoidFerries) "$route&avoid=ferries" else route
+    fun hasKnownFerryAlternative(origin: GeoPoint?, stop: NavigationStop?): Boolean =
+        stop?.takeIf { it.valid }?.let {
+            dongoKunduWaypoint(origin, GeoPoint(it.latitude, it.longitude)) != null
+        } == true
+
+    fun dongoKunduWaypoint(origin: GeoPoint?, destination: GeoPoint): GeoPoint? {
+        fun GeoPoint.northBank() = latitude in -4.067..-3.87 && longitude in 39.53..39.8
+        fun GeoPoint.southBank() = latitude in -4.45..-4.08 && longitude in 39.43..39.73
+        // Direction-specific carriageways on Mteza Bridge.
+        return when {
+            origin == null -> null
+            origin.southBank() && destination.northBank() -> GeoPoint(-4.0734347, 39.5763768)
+            origin.northBank() && destination.southBank() -> GeoPoint(-4.0734986, 39.5770146)
+            else -> null
+        }
+    }
+
+    fun directions(stop: NavigationStop, avoidFerries: Boolean = false, origin: GeoPoint? = null): String? {
+        if (!stop.valid) return null
+        val destination = GeoPoint(stop.latitude, stop.longitude)
+        val route = "https://www.google.com/maps/dir/?api=1&destination=${encode("${stop.latitude},${stop.longitude}")}&travelmode=driving"
+        if (!avoidFerries) return "$route&dir_action=navigate"
+        val bypass = dongoKunduWaypoint(origin, destination) ?: return "$route&avoid=ferries"
+        val waypoint = encode("${bypass.latitude},${bypass.longitude}")
+        return "$route&avoid=ferries&waypoints=$waypoint"
     }
     fun addressSearch(address:String):String?=address.trim().takeIf{it.length in 3..300 && it.none{c->c.code<32}}?.let{
         "https://www.google.com/maps/search/?api=1&query=${encode(it)}"

@@ -14,6 +14,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 data class DriverSession(val token:String,val expiresAt:String?)
+internal data class DriverSessionRestore(val session: DriverSession? = null, val message: String? = null)
 class DriverSessionStore(context:Context) {
     private val file=File(context.noBackupFilesDir,"driver-session.enc")
     private val tripFile = File(context.noBackupFilesDir, "driver-active-trip.enc")
@@ -38,15 +39,22 @@ class DriverSessionStore(context:Context) {
     }
     fun save(session:DriverSession)=writeEncrypted(file,JSONObject().put("token",session.token)
         .put("expiresAt",session.expiresAt ?: JSONObject.NULL))
-    fun load():DriverSession? {
-        if(!file.exists())return null
+    fun load(): DriverSession? = restore().session
+
+    internal fun restore(): DriverSessionRestore {
+        if (!file.exists() && !File(file.path + ".bak").exists()) return DriverSessionRestore()
         return runCatching {
-            val json=readEncrypted(file)
+            val json = readEncrypted(file)
             check(json.has("expiresAt"))
-            val expiresAt = if (json.isNull("expiresAt")) null else json.getString("expiresAt")
-            DriverSession(json.getString("token"), expiresAt)
-                .takeIf { expiresAt == null || Instant.parse(expiresAt).isAfter(Instant.now()) }
-        }.getOrNull()
+            val expiresAt = if (json.isNull("expiresAt")) null else Instant.parse(json.getString("expiresAt"))
+            if (expiresAt != null && !expiresAt.isAfter(Instant.now())) {
+                DriverSessionRestore(message = "Your sign-in expired. Request a new email code to continue.")
+            } else {
+                DriverSessionRestore(DriverSession(json.getString("token"), expiresAt?.toString()))
+            }
+        }.getOrElse {
+            DriverSessionRestore(message = "Mireli could not restore the saved sign-in on this phone. Sign in again.")
+        }
     }
     fun clear() {
         AtomicFile(file).delete()

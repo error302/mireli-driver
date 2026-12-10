@@ -10,11 +10,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.mireli.driver.DocumentUpload
 import com.mireli.driver.domain.OnboardingPolicy
 import org.json.JSONObject
+
+@Composable
+internal fun RequiredFieldLabel(label: String, style: TextStyle = TextStyle.Default) {
+    val accent = MaterialTheme.colorScheme.error
+    Text(buildAnnotatedString {
+        append(label)
+        withStyle(SpanStyle(color = accent)) { append(" *") }
+    }, style = style)
+}
 
 @Composable
 internal fun DriverDocumentRow(
@@ -29,6 +42,7 @@ internal fun DriverDocumentRow(
     onUpload: (String) -> Unit
 ) {
     val title = requirement.getString("title")
+    val required = requirement.getBoolean("required")
     val expires = requirement.getBoolean("expires")
     val state = evidence?.optString("state")
     val storedExpiry = (evidence?.opt("expiresAt") as? String)?.take(10).orEmpty()
@@ -48,8 +62,9 @@ internal fun DriverDocumentRow(
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(title, style = MaterialTheme.typography.titleMedium)
-                val requirementLabel = if (requirement.getBoolean("required")) "Required" else "Optional"
+                if (required) RequiredFieldLabel(title, MaterialTheme.typography.titleMedium)
+                else Text(title, style = MaterialTheme.typography.titleMedium)
+                val requirementLabel = if (required) "Required" else "Optional"
                 Text(if (showRequirement) "$requirementLabel · $status" else status,
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant)
@@ -77,7 +92,7 @@ internal fun DriverDocumentRow(
         DepartureReveal(editingExpiry && (canEdit || upload?.uploading == true)) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 TextField(expiry, { expiry = it.take(10) }, Modifier.fillMaxWidth(),
-                    label = { Text("Expiry · YYYY-MM-DD") }, singleLine = true, enabled = canEdit,
+                    label = { RequiredFieldLabel("Expiry · YYYY-MM-DD") }, singleLine = true, enabled = canEdit,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii), colors = departureFieldColors(),
                     isError = expiry.length == 10 && !validExpiry,
                     supportingText = if (expiry.length == 10 && !validExpiry) {

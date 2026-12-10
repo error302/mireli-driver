@@ -1,6 +1,8 @@
 package com.mireli.driver.ui
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -58,8 +60,14 @@ internal fun DriverSectionHeader(
                 modifier = Modifier.size(40.dp).padding(3.dp))
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, Modifier.semantics { heading() }, color = colors.secondary,
-                style = MaterialTheme.typography.pageTitle)
+            AnimatedContent(
+                targetState = title,
+                transitionSpec = { fadeIn(tween(MireliMotion.Base)) togetherWith fadeOut(tween(MireliMotion.Fast)) },
+                label = "section"
+            ) { current ->
+                Text(current, Modifier.semantics { heading() }, color = colors.secondary,
+                    style = MaterialTheme.typography.pageTitle)
+            }
             detail?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant) }
         }
         action()

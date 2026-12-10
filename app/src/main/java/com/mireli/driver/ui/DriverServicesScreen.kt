@@ -43,6 +43,11 @@ import com.mireli.driver.BuildConfig
 import com.mireli.driver.DriverServiceState
 import com.mireli.driver.DriverServicesViewModel
 import com.mireli.driver.domain.NavigationStop
+import com.mireli.driver.domain.AirportCommitment
+import com.mireli.driver.domain.DriverServiceFilter
+import com.mireli.driver.domain.driverItinerary
+import com.mireli.driver.domain.nextConfirmedPickup
+import com.mireli.driver.domain.scheduleWarnings
 import com.mireli.driver.domain.OnboardingPolicy
 import com.mireli.driver.domain.StatementPeriod
 import org.json.JSONArray
@@ -83,6 +88,7 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
     var email by rememberSaveable {mutableStateOf("")};var code by remember {mutableStateOf("")}
     var section by rememberSaveable {mutableIntStateOf(4)};var accepted by rememberSaveable {mutableStateOf(false)}
     var tripHistory by rememberSaveable {mutableStateOf(false)}
+    var serviceFilter by rememberSaveable { mutableStateOf(DriverServiceFilter.All) }
     var highlightedTripId by rememberSaveable { mutableStateOf<String?>(null) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(lifecycle, vm, state.signedIn, section) {
@@ -300,6 +306,18 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
         }
     }
     val eligible = state.eligibility?.optBoolean("eligible") == true
+    val airportCommitment = remember(eligible, state.airportTransfers) {
+        AirportCommitment.next(state.airportTransfers.takeIf { eligible })
+    }
+    val itinerary = remember(state.trips, state.airportTransfers, eligible) {
+        driverItinerary(state.trips?.optJSONArray("trips")?.objects().orEmpty(), state.airportTransfers.takeIf { eligible })
+    }
+    val warnings = remember(itinerary, state.tripDataCurrent) {
+        itinerary.filter { it.service == DriverServiceFilter.Airport || state.tripDataCurrent }.scheduleWarnings()
+    }
+    val nextPickup = if (eligible) itinerary.filter {
+        it.service == DriverServiceFilter.Airport || state.tripDataCurrent
+    }.nextConfirmedPickup() else null
     val trips = state.trips?.optJSONArray("trips")?.objects()
     val assignment = if (section == 3 && !tripHistory) {
         trips?.filter { it.isActiveTransfer() }?.minWithOrNull(
@@ -374,23 +392,22 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
                     TextButton(onClick = vm::refresh) { Text("Reload application") }
                 }
             }
-            if(section==0 && !guidedApplication)item {
-                // Refresh is swipe-down; the light/dark switch now lives on the Home header.
-                DriverSectionHeader("Account")
-            }
-            if (section == 1) item {
-                DriverSectionHeader("Wallet") {
-                    IconButton(onClick = vm::refreshWallet, enabled = !state.walletLoading,
-                        modifier = Modifier.size(MireliDesign.TouchTarget)) {
-                        Icon(MireliIcons.Refresh, "Refresh wallet", tint = MaterialTheme.colorScheme.secondary)
-                    }
+            if (!guidedApplication && section in listOf(0, 1, 3)) item(key = "driver_section_header") {
+                val title = when (section) {
+                    0 -> "Account"
+                    1 -> "Wallet"
+                    else -> "Trips"
                 }
-            }
-            if(section==3)item {
-                DriverSectionHeader("Trips", "Departure times · EAT") {
-                    IconButton(onClick = { navTarget = NavTarget(null, null) },
-                        modifier = Modifier.size(MireliDesign.TouchTarget)) {
-                        Icon(MireliIcons.Map, "Open live map", tint = MaterialTheme.colorScheme.secondary)
+                DriverSectionHeader(title, if (section == 3) "Scheduled times · EAT" else null) {
+                    when (section) {
+                        1 -> IconButton(onClick = vm::refreshWallet, enabled = !state.walletLoading,
+                            modifier = Modifier.size(MireliDesign.TouchTarget)) {
+                            Icon(MireliIcons.Refresh, "Refresh wallet", tint = MaterialTheme.colorScheme.secondary)
+                        }
+                        3 -> IconButton(onClick = { navTarget = NavTarget(null, null) },
+                            modifier = Modifier.size(MireliDesign.TouchTarget)) {
+                            Icon(MireliIcons.Map, "Open live map", tint = MaterialTheme.colorScheme.secondary)
+                        }
                     }
                 }
             }
@@ -444,7 +461,11 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
                             renewalNote = renewalNote(state.eligibility),
                             schedule = schedule,
                             onRefreshTimetable = vm::refreshTimetable,
-                            photo = profilePhoto
+                            photo = profilePhoto,
+                            airportCommitment = airportCommitment,
+                            airportTransfersSyncedAt = state.airportTransfersSyncedAt,
+                            onManageAirport = { section = 0 },
+                            nextPickup = nextPickup,
                         )
                     }
                 }else if(section==0&&onboarding!=null&&app!=null) {
@@ -515,6 +536,8 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 DepartureSection("Verification checklist")
                                 if (required.isNotEmpty()) {
+                                    Text("* Required for verification", style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     Text(checklistLabel(onFile, required.size, applicationStatus),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -588,7 +611,7 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
                             color=MaterialTheme.colorScheme.error)
                         Row(Modifier.fillMaxWidth().toggleable(accepted,enabled=canEdit&&policiesAvailable,role=Role.Checkbox,onValueChange={accepted=it}),verticalAlignment=Alignment.CenterVertically){
                             Checkbox(accepted,null,enabled=canEdit&&policiesAvailable)
-                            Text(if(BuildConfig.DRIVER_SERVICE_TEST)"I acknowledge this synthetic application and test checklist." else "I have read the current driver terms and privacy notice.")
+                            RequiredFieldLabel(if(BuildConfig.DRIVER_SERVICE_TEST)"I acknowledge this synthetic application and test checklist." else "I have read the current driver terms and privacy notice.")
                         }
                         DepartureButton(onClick={vm.submit(accepted)},enabled=canEdit&&policiesAvailable&&accepted&&applicationStatus in listOf("draft","changes_requested")&&(!guidedApplication || reviewReady),modifier=Modifier.fillMaxWidth()){Text("Submit for compliance review")}
                     }}
@@ -614,17 +637,26 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
                         onDismissWithdrawal = vm::clearWithdrawalStatus,
                     )
                 }else if(section==3) {
-                    val allTrips=state.trips?.getJSONArray("trips")?.objects()?:emptyList()
-                    val visibleTrips=if(tripHistory)allTrips.filterNot{it.isActiveTransfer()} else
-                        allTrips.filter{it.isActiveTransfer()}.sortedWith(
-                            compareBy<JSONObject> { it.optString("id") != highlightedTripId }.then(transferOrder()))
+                    val visibleTrips = itinerary.filter { entry ->
+                        (serviceFilter == DriverServiceFilter.All || serviceFilter == entry.service) &&
+                            (entry.service == DriverServiceFilter.Sgr && tripHistory != entry.trip.isActiveTransfer() ||
+                                entry.service == DriverServiceFilter.Airport && !tripHistory)
+                    }
                     item {
                         DepartureTripTabs(tripHistory) { history ->
                             if (!history && tripHistory) highlightedTripId = null
                             tripHistory = history
                         }
                     }
-                    assignment?.let { trip ->
+                    item {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            DriverServiceFilter.entries.forEach { filter ->
+                                FilterChip(selected = serviceFilter == filter, onClick = { serviceFilter = filter },
+                                    label = { Text(filter.label) })
+                            }
+                        }
+                    }
+                    assignment?.takeIf { serviceFilter != DriverServiceFilter.Airport && !tripHistory }?.let { trip ->
                         item(key = "active-trip-overview-${trip.optString("id")}") {
                             ActiveTripOverview(
                                 trip = trip,
@@ -634,7 +666,7 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
                                 showMap = navTarget == null,
                                 onStartNavigation = { stop -> navTarget = NavTarget(trip.optString("id"), stop) },
                                 onPickupSearch = if (state.destinationSearchOpen) vm::searchDestinations else null,
-                                onPickupRoute = if (state.destinationSearchOpen) vm::destinationRoute else null,
+                                onPickupRoute = if (state.destinationNavigationOpen) vm::destinationRoute else null,
                             )
                             TextButton(onClick = { openSupport("trip") }) { Text("Get trip help") }
                         }
@@ -644,7 +676,14 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
                             TextButton(onClick = { section = 0 }) { Text("Check documents") }
                         }
                     }
-                    itemsIndexed(visibleTrips.filterNot { state.trips?.optBoolean("cached") == true }, key={_, trip -> trip.getString("id")}){index, trip->
+                    itemsIndexed(visibleTrips.filterNot { it.service == DriverServiceFilter.Sgr && state.trips?.optBoolean("cached") == true }, key = { _, entry -> entry.key }) { index, entry ->
+                        val trip = entry.trip
+                        warnings[entry.key]?.takeUnless { tripHistory }?.let { DepartureNote(it.label) }
+                        if (entry.service == DriverServiceFilter.Airport) {
+                            AirportCommitmentCard(AirportCommitment(trip, requireNotNull(entry.confirmedPickupAt)),
+                                state.airportTransfersSyncedAt, scheduled = true) { section = 0 }
+                            return@itemsIndexed
+                        }
                         val active = assignment?.optString("id") == trip.optString("id")
                         LiveTripCard(trip,busy,
                             state.eligibility?.optBoolean("eligible")==true,vm::tripCommand,routeRequest,
@@ -652,7 +691,7 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
                                 (!tripHistory && index == 0),
                             onStartNavigation = { stop -> navTarget = NavTarget(trip.optString("id"), stop) },
                             onPickupSearch = if (state.destinationSearchOpen) vm::searchDestinations else null,
-                            onPickupRoute = if (state.destinationSearchOpen) vm::destinationRoute else null,
+                            onPickupRoute = if (state.destinationNavigationOpen) vm::destinationRoute else null,
                             onSearchAddress = if (state.destinationSearchOpen) { address ->
                                 navTarget = NavTarget(null, null, address)
                             } else null,
@@ -664,13 +703,15 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
                             verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(when {
                                 state.trips==null && state.loading -> "Loading trips…"
+                                tripHistory && serviceFilter == DriverServiceFilter.Airport -> "Airport history is unavailable"
+                                !tripHistory && serviceFilter == DriverServiceFilter.Airport && eligible && state.airportTransfers == null -> "Airport assignments unavailable"
                                 state.trips==null -> "Trip list unavailable"
                                 tripHistory -> "No past trips"
                                 else -> "No current assignments"
                             }, style = MaterialTheme.typography.titleMedium)
                             if (state.trips != null || !state.loading) DepartureNote(when {
                                 state.trips==null -> "Refresh your account to check for transfers."
-                                tripHistory -> "Completed, cancelled and declined trips will show here."
+                                tripHistory -> "SGR history includes completed, cancelled and declined trips."
                                 !eligible -> "Assignments open after verification."
                                 else -> "New assignments will appear here."
                             })
@@ -752,7 +793,7 @@ private fun checklistLabel(onFile: Int, requiredTotal: Int, applicationStatus: S
         DriverNavigationScreen(
             tripId=target.tripId, stop=target.stop?.takeUnless { pickupTarget != null }, onRequestRoute=routeRequest, onClose={navTarget=null},
             onSearch = if (state.destinationSearchOpen) vm::searchDestinations else null,
-            onDestinationRoute = if (state.destinationSearchOpen) vm::destinationRoute else null,
+            onDestinationRoute = if (state.destinationNavigationOpen) vm::destinationRoute else null,
             satelliteToken = if (state.satelliteOpen) vm.satelliteSessionToken() else null,
             initialQuery = target.query,
             initialDestination = pickupTarget
@@ -790,15 +831,17 @@ private fun renewalNote(eligibility: JSONObject?): String? {
         licence.trim() != app.getString("licenceClass") || cab.trim() != profile.getString("cabType") ||
         owner != app.getBoolean("ownsVehicle")
     Column(verticalArrangement=Arrangement.spacedBy(10.dp)) {
-        TextField(contactPhone,{contactPhone=it.take(20)},label={Text("Kenyan contact phone")},keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Phone),singleLine=true,enabled=editable&&storedPhone.isBlank(),modifier=Modifier.fillMaxWidth(),colors=departureFieldColors())
+        Text("* Required for verification", style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        TextField(contactPhone,{contactPhone=it.take(20)},label={RequiredFieldLabel("Kenyan contact phone")},keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Phone),singleLine=true,enabled=editable&&storedPhone.isBlank(),modifier=Modifier.fillMaxWidth(),colors=departureFieldColors())
         if (storedPhone.isNotBlank()) Text("Contact Support to change this number.", style = MaterialTheme.typography.bodySmall)
-        TextField(name,{name=it.take(100)},label={Text("Driver full name")},singleLine=true,enabled=editable,modifier=Modifier.fillMaxWidth(),colors=departureFieldColors())
-        key(version) { VehicleTypePicker(cab, { cab = it }, enabled = editable) }
-        TextField(plate,{plate=it.take(15).uppercase()},label={Text("Registration plate")},singleLine=true,enabled=editable,modifier=Modifier.fillMaxWidth(),colors=departureFieldColors())
-        TextField(capacity,{capacity=it.filter(Char::isDigit).take(2)},label={Text("Passenger seats")},
+        TextField(name,{name=it.take(100)},label={RequiredFieldLabel("Driver full name")},singleLine=true,enabled=editable,modifier=Modifier.fillMaxWidth(),colors=departureFieldColors())
+        key(version) { VehicleTypePicker(cab, { cab = it }, enabled = editable, required = true) }
+        TextField(plate,{plate=it.take(15).uppercase()},label={RequiredFieldLabel("Registration plate")},singleLine=true,enabled=editable,modifier=Modifier.fillMaxWidth(),colors=departureFieldColors())
+        TextField(capacity,{capacity=it.filter(Char::isDigit).take(2)},label={RequiredFieldLabel("Passenger seats")},
             supportingText={Text("Use the approved capacity, excluding the driver.")},
             keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Number),singleLine=true,enabled=editable,modifier=Modifier.fillMaxWidth(),colors=departureFieldColors())
-        TextField(licence,{licence=it.take(20)},label={Text("Licence class")},singleLine=true,enabled=editable,modifier=Modifier.fillMaxWidth(),colors=departureFieldColors())
+        TextField(licence,{licence=it.take(20)},label={RequiredFieldLabel("Licence class")},singleLine=true,enabled=editable,modifier=Modifier.fillMaxWidth(),colors=departureFieldColors())
         Row(Modifier.fillMaxWidth().toggleable(owner,enabled=editable,role=Role.Checkbox,onValueChange={owner=it}),verticalAlignment=Alignment.CenterVertically){Checkbox(owner,null);Text("I own this vehicle")}
         DepartureButton(onClick={save(name,plate,capacity,licence,cab,owner,contactPhone)},enabled=editable&&valid&&changed,modifier=Modifier.fillMaxWidth()){Text("Save profile to Mireli")}
     }

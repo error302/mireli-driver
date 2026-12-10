@@ -1,7 +1,6 @@
 package com.mireli.driver.ui
 
 import android.location.Location
-import android.net.Uri
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -25,9 +24,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.mireli.driver.domain.AirportCommitment
+import com.mireli.driver.domain.DriverNavigation
 import com.mireli.driver.domain.DriverRoute
 import com.mireli.driver.domain.GeoPoint
 import com.mireli.driver.domain.NavigationStop
+import com.mireli.driver.domain.airportNavigationStop
+import com.mireli.driver.domain.airportPickupInstant
+import com.mireli.driver.domain.onwardAirportPickup
 import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
@@ -36,6 +40,54 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 private val pickupFormat = DateTimeFormatter.ofPattern("EEE d MMM, HH:mm 'EAT'").withZone(ZoneId.of("Africa/Nairobi"))
+
+@Composable
+internal fun AirportCommitmentCard(commitment: AirportCommitment, syncedAt: Instant?, scheduled: Boolean = false, onManage: () -> Unit) {
+    val ride = commitment.ride
+    val leg = if (commitment.driving) "dropoff" else "pickup"
+    val stop = ride.airportNavigationStop(leg)
+    DriverOverviewSurface {
+        Text(when {
+            commitment.driving -> "Airport trip in progress"
+            scheduled -> "Airport pickup"
+            else -> "Next airport pickup"
+        },
+            style = MaterialTheme.typography.titleMedium)
+        if (!commitment.driving) Text(pickupFormat.format(commitment.pickupAt))
+        val name = ride.optJSONObject("navigation")?.optJSONObject(leg)?.opt("name") as? String
+        name?.takeIf(String::isNotBlank)?.let { Text(it, style = MaterialTheme.typography.titleSmall) }
+        if (scheduled && !commitment.driving) {
+            (ride.optJSONObject("navigation")?.optJSONObject("dropoff")?.opt("name") as? String)
+                ?.takeIf(String::isNotBlank)?.let { Text("Drop-off · $it", style = MaterialTheme.typography.bodySmall) }
+        }
+        val passengers = ride.optInt("passengers")
+        if (passengers > 0) Text(if (passengers == 1) "1 passenger" else "$passengers passengers")
+        if (!commitment.driving) {
+            (ride.opt("flight") as? String)?.takeIf(String::isNotBlank)?.let { Text("Flight $it") }
+            (ride.opt("luggage") as? String)?.takeIf(String::isNotBlank)?.let { Text("Luggage: $it") }
+            if (!scheduled) Text("Departure guidance needs a road travel estimate.", style = MaterialTheme.typography.bodySmall)
+        }
+        AirportDirectionsButton(stop, commitment.driving)
+        syncedAt?.let { Text("Checked ${pickupFormat.format(it)}", style = MaterialTheme.typography.bodySmall) }
+        TextButton(onClick = onManage) { Text("Manage airport transfers") }
+    }
+}
+
+@Composable
+private fun AirportDirectionsButton(stop: NavigationStop?, driving: Boolean) {
+    val url = stop?.let { DriverNavigation.directions(it) }
+    if (url == null) {
+        Text(if (driving) "Drop-off pin unavailable" else "Pickup pin unavailable",
+            style = MaterialTheme.typography.bodySmall)
+        return
+    }
+    val links = LocalUriHandler.current
+    var directionsError by remember(url) { mutableStateOf(false) }
+    TextButton(onClick = { directionsError = runCatching { links.openUri(url) }.isFailure }) {
+        Text(if (driving) "Drop-off in Google Maps" else "Pickup in Google Maps")
+    }
+    if (directionsError) Text("Could not open directions.", color = MaterialTheme.colorScheme.error)
+}
 
 @Composable
 internal fun DriverAirportTransfersCard(
@@ -70,6 +122,11 @@ internal fun DriverAirportTransfersCard(
                 }
                 AirportTransferRows(data.optJSONArray("assigned"), loading, now, onCommand,
                     navigationId, { navigationId = it }, onRoute, onSharePosition)
+                onwardAirportPickup(data, AirportCommitment.next(data), now)?.let { pickup ->
+                    Text("Possible onward pickup at your airport drop-off", style = MaterialTheme.typography.titleSmall)
+                    Text("${pickupFormat.format(pickup)} · Travel time and availability must be confirmed.",
+                        style = MaterialTheme.typography.bodySmall)
+                }
                 AirportTransferRows(data.optJSONArray("requests"), loading, now, onCommand,
                     navigationId, { navigationId = it }, onRoute, onSharePosition)
                 if (data.optString("rideService") != "sgr" &&
@@ -92,7 +149,6 @@ private fun AirportTransferRows(
     onRoute: suspend (GeoPoint, GeoPoint, Boolean) -> DriverRoute,
     onSharePosition: suspend (String, String, Location, Int?) -> Unit,
 ) {
-    val links = LocalUriHandler.current
     for (index in 0 until (rows?.length() ?: 0)) {
         val ride = rows?.optJSONObject(index) ?: continue
         val id = ride.getString("id")
@@ -100,7 +156,7 @@ private fun AirportTransferRows(
             val airport = if (ride.optString("airport") == "mba") "Moi International Airport, Mombasa" else "Ukunda Airstrip, Diani"
             val from = ride.optString("direction") == "from"
             val address = ride.optString("address")
-            val pickupAt = runCatching { Instant.parse(ride.getString("pickupAt")) }.getOrNull()
+            val pickupAt = ride.airportPickupInstant()
             val status = ride.optString("status")
             val nav = ride.optJSONObject("navigation")
             val arrived = nav?.opt("arrivedAt") is String
@@ -109,14 +165,7 @@ private fun AirportTransferRows(
             val withinWindow = driving || pickupAt?.let { !now.isBefore(it.minusSeconds(1_800)) } == true
             val phase = if (driving) "in_progress" else if (arrived) "at_pickup" else "accepted"
             val leg = if (driving) "dropoff" else "pickup"
-            val fallbackName = if (driving) if (from) address else airport else if (from) airport else address
-            val point = nav?.optJSONObject(leg)
-            val stop = point?.let {
-                val lat = it.optDouble("lat")
-                val lng = it.optDouble("lng")
-                NavigationStop("airport-$id-$leg", it.optString("name", fallbackName), lat, lng).takeIf(NavigationStop::valid)
-            }
-            var directionsError by remember { mutableStateOf(false) }
+            val stop = ride.airportNavigationStop(leg)
 
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -143,16 +192,7 @@ private fun AirportTransferRows(
                                     })
                             }
                         }
-                        TextButton(onClick = {
-                            val destination = stop?.let { "${it.latitude},${it.longitude}" } ?: fallbackName
-                            val url = Uri.parse("https://www.google.com/maps/dir/").buildUpon()
-                                .appendQueryParameter("api", "1")
-                                .appendQueryParameter("destination", destination)
-                                .appendQueryParameter("travelmode", "driving")
-                                .build()
-                            directionsError = runCatching { links.openUri(url.toString()) }.isFailure
-                        }) { Text(if (driving) "Drop-off in Google Maps" else "Pickup in Google Maps") }
-                        if (directionsError) Text("Could not open directions.", color = MaterialTheme.colorScheme.error)
+                        AirportDirectionsButton(stop, driving)
                         when {
                             driving -> Button(onClick = { onNavigate(null); onCommand(id, "complete") }, enabled = !loading) { Text("Complete transfer") }
                             arrived -> Button(onClick = { onCommand(id, "start") }, enabled = !loading && withinWindow) { Text("Start transfer") }

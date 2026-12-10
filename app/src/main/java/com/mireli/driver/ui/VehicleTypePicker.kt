@@ -1,5 +1,6 @@
 package com.mireli.driver.ui
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -8,17 +9,18 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.painterResource
+import com.mireli.driver.R
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 
-private enum class VehicleOption(val label: String, val detail: String, val symbol: () -> ImageVector) {
-    MOTORCYCLE("Motorcycle", "Boda boda", { MireliIcons.Motorcycle }),
-    TUK_TUK("Tuk-tuk", "Passenger three-wheeler", { MireliIcons.TukTuk }),
-    CAR("Car", "Sedan, hatchback or SUV", { MireliIcons.DirectionsCar }),
-    VAN("Van", "Passenger van or shuttle", { MireliIcons.Van }),
-    BUS("Bus or minibus", "Larger passenger vehicle", { MireliIcons.Bus }),
-    OTHER("Other vehicle", "Enter the type on your documents", { MireliIcons.Badge });
+private enum class VehicleOption(val label: String, val detail: String, val artwork: Int) {
+    MOTORCYCLE("Motorcycle", "Boda boda", R.drawable.driver_vehicle_motorbike),
+    TUK_TUK("Tuk-tuk", "Passenger three-wheeler", R.drawable.driver_vehicle_tuk_tuk),
+    CAR("Car", "Sedan, hatchback or SUV", R.drawable.driver_vehicle_car),
+    VAN("Van", "Passenger van or shuttle", R.drawable.driver_vehicle_van),
+    BUS("Bus or minibus", "Larger passenger vehicle", R.drawable.driver_vehicle_bus),
+    OTHER("Other vehicle", "Enter the type on your documents", R.drawable.driver_vehicle_other);
 
     companion object {
         fun forValue(value: String): VehicleOption? = when (value.trim().lowercase()) {
@@ -34,13 +36,14 @@ private enum class VehicleOption(val label: String, val detail: String, val symb
 }
 
 @Composable
-internal fun VehicleTypePicker(value: String, onChange: (String) -> Unit, enabled: Boolean) {
+internal fun VehicleTypePicker(value: String, onChange: (String) -> Unit, enabled: Boolean, required: Boolean = false) {
     var choosingOther by rememberSaveable { mutableStateOf(false) }
     val selected = if (choosingOther) VehicleOption.OTHER else VehicleOption.forValue(value)
     val colors = MaterialTheme.colorScheme
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("What do you drive?", style = MaterialTheme.typography.titleMedium)
+        if (required) RequiredFieldLabel("Vehicle type", MaterialTheme.typography.titleMedium)
+        else Text("What do you drive?", style = MaterialTheme.typography.titleMedium)
         Text("Choose the vehicle you’ll register with Mireli.", style = MaterialTheme.typography.bodySmall,
             color = colors.onSurfaceVariant)
         Surface(shape = MaterialTheme.shapes.medium, color = colors.surfaceContainer) {
@@ -53,7 +56,7 @@ internal fun VehicleTypePicker(value: String, onChange: (String) -> Unit, enable
                         contentColor = if (active) colors.onSecondaryContainer else colors.onSurface
                     ) {
                         Row(
-                            Modifier.fillMaxWidth().heightIn(min = 60.dp)
+                            Modifier.fillMaxWidth().heightIn(min = 60.dp).staggerIn(index)
                                 .selectable(selected = active, enabled = enabled, role = Role.RadioButton) {
                                     choosingOther = option == VehicleOption.OTHER
                                     if (!active) onChange(if (choosingOther) "" else option.label)
@@ -61,7 +64,11 @@ internal fun VehicleTypePicker(value: String, onChange: (String) -> Unit, enable
                             horizontalArrangement = Arrangement.spacedBy(14.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(option.symbol(), contentDescription = null, Modifier.size(30.dp), tint = colors.primary)
+                            Image(
+                                painterResource(option.artwork),
+                                contentDescription = null,
+                                modifier = Modifier.size(width = 62.dp, height = 43.dp)
+                            )
                             Column(Modifier.weight(1f)) {
                                 Text(option.label, style = MaterialTheme.typography.titleSmall)
                                 Text(option.detail, style = MaterialTheme.typography.bodySmall)
@@ -74,7 +81,7 @@ internal fun VehicleTypePicker(value: String, onChange: (String) -> Unit, enable
         }
         if (selected == VehicleOption.OTHER) {
             OutlinedTextField(value, { choosingOther = true; onChange(it.take(80)) },
-                label = { Text("Describe your vehicle type") },
+                label = { if (required) RequiredFieldLabel("Describe your vehicle type") else Text("Describe your vehicle type") },
                 modifier = Modifier.fillMaxWidth(), singleLine = true, enabled = enabled)
         }
     }

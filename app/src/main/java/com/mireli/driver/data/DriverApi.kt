@@ -9,7 +9,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URI
-import java.time.LocalTime
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -63,23 +62,9 @@ class DriverApi {
         } ?: throw DriverServiceException(503, "Connection timed out. Check your network and try again.")
     }
 
-    internal suspend fun timetable(): List<SgrTimetable.Service> {
+    internal suspend fun timetable(stationCode: String = "MTM"): List<SgrTimetable.Service> {
         val trains = requestJson("/api/trains").getJSONArray("trains")
-        return (0 until trains.length()).mapNotNull { index ->
-            val train = trains.getJSONObject(index)
-            val outbound = train.getString("originCode") == "MTM" && train.getString("destCode") == "NTM"
-            val inbound = train.getString("originCode") == "NTM" && train.getString("destCode") == "MTM"
-            if (!outbound && !inbound) return@mapNotNull null
-            val days = train.getJSONArray("serviceDays")
-            val clock = LocalTime.parse(train.getString(if (outbound) "originTime" else "destTime"))
-            val offset = if (outbound) 0 else train.getInt("destDayOffset")
-            require(offset in 0..1)
-            val serviceDays = (0 until days.length()).map { days.getInt(it) }.toSet()
-            require(serviceDays.isNotEmpty() && serviceDays.all { it in 0..6 })
-            SgrTimetable.Service(train.getString("name"),
-                if (outbound) SgrTimetable.Movement.Departure else SgrTimetable.Movement.Arrival,
-                clock, offset.toLong(), serviceDays)
-        }
+        return SgrTimetable.atStation(trains, stationCode)
     }
 
     private suspend fun requestJson(

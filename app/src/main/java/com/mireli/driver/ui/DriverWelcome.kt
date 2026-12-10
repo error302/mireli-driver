@@ -106,8 +106,12 @@ internal fun DriverWelcome(onSignIn: () -> Unit, onRegister: () -> Unit, message
                     }
                     message?.let { Text(it, color = WelcomeText, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodySmall) }
                     Spacer(Modifier.height(2.dp))
-                    WelcomeButton("Sign in", "driver_welcome_sign_in", WelcomeMint, navy, onSignIn)
-                    WelcomeButton("Register", "driver_welcome_register", WelcomeBlue, Color.White, onRegister)
+                    Box(Modifier.staggerIn(0)) {
+                        WelcomeButton("Sign in", "driver_welcome_sign_in", WelcomeMint, navy, onSignIn)
+                    }
+                    Box(Modifier.staggerIn(1)) {
+                        WelcomeButton("Register", "driver_welcome_register", WelcomeBlue, Color.White, onRegister)
+                    }
                     if (onClose != null) TextButton(onClick = onClose) { Text("Back to preview", color = WelcomeText) }
                 }
             }
